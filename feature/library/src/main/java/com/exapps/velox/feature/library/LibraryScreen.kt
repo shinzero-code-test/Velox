@@ -678,47 +678,56 @@ private fun sortLabel(order: SortOrder): String = stringResource(
 )
 
 /**
+ * Encodes a [CollectionKey] for [CollectionKeySaver] as a single
+ * string ("{kind}|{arg}|{title}") — small, fast, and human-debuggable
+ * if it ever ends up in a SavedStateHandle dump. Extracted as a pure
+ * function so unit tests can round-trip the format directly:
+ * `Saver.save` is a `SaverScope` member extension that does not
+ * resolve in JVM unit-test compilation in this Compose version.
+ */
+internal fun CollectionKey?.encodeForSaver(): String = when (val key = this) {
+    null -> ""
+    is CollectionKey.AlbumKey -> "album|${key.albumId}|${key.title}"
+    is CollectionKey.ArtistKey -> "artist|${key.artistId}|${key.title}"
+    is CollectionKey.FolderKey -> "folder|${key.folderPath}|${key.title}"
+    is CollectionKey.GenreKey -> "genre|${key.genre}|${key.title}"
+}
+
+/** Inverse of [encodeForSaver]; see its KDoc for why this exists. */
+internal fun decodeCollectionKey(raw: String): CollectionKey? =
+    if (raw.isEmpty()) {
+        null
+    } else {
+        val parts = raw.split("|", limit = 3)
+        when (parts.getOrNull(0)) {
+            "album" -> CollectionKey.AlbumKey(
+                albumId = parts.getOrNull(1)?.toLongOrNull() ?: 0L,
+                title = parts.getOrNull(2).orEmpty(),
+            )
+            "artist" -> CollectionKey.ArtistKey(
+                artistId = parts.getOrNull(1)?.toLongOrNull() ?: 0L,
+                title = parts.getOrNull(2).orEmpty(),
+            )
+            "folder" -> CollectionKey.FolderKey(
+                folderPath = parts.getOrNull(1).orEmpty(),
+                title = parts.getOrNull(2).orEmpty(),
+            )
+            "genre" -> CollectionKey.GenreKey(
+                genre = parts.getOrNull(1).orEmpty(),
+                title = parts.getOrNull(2).orEmpty(),
+            )
+            else -> null
+        }
+    }
+
+/**
  * Compose Saver for [CollectionKey] so the two-pane selection survives
- * configuration changes. Stored as a single string
- * ("{kind}|{arg1}|{arg2}|{title}") — small, fast, and human-debuggable
- * if it ever ends up in a SavedStateHandle dump.
+ * configuration changes. Delegates to [encodeForSaver] /
+ * [decodeCollectionKey], which hold the string format.
  */
 internal val CollectionKeySaver: Saver<CollectionKey?, String> = Saver(
-    save = { key ->
-        when (key) {
-            null -> ""
-            is CollectionKey.AlbumKey -> "album|${key.albumId}|${key.title}"
-            is CollectionKey.ArtistKey -> "artist|${key.artistId}|${key.title}"
-            is CollectionKey.FolderKey -> "folder|${key.folderPath}|${key.title}"
-            is CollectionKey.GenreKey -> "genre|${key.genre}|${key.title}"
-        }
-    },
-    restore = { raw ->
-        if (raw.isEmpty()) {
-            null
-        } else {
-            val parts = raw.split("|", limit = 3)
-            when (parts.getOrNull(0)) {
-                "album" -> CollectionKey.AlbumKey(
-                    albumId = parts.getOrNull(1)?.toLongOrNull() ?: 0L,
-                    title = parts.getOrNull(2).orEmpty(),
-                )
-                "artist" -> CollectionKey.ArtistKey(
-                    artistId = parts.getOrNull(1)?.toLongOrNull() ?: 0L,
-                    title = parts.getOrNull(2).orEmpty(),
-                )
-                "folder" -> CollectionKey.FolderKey(
-                    folderPath = parts.getOrNull(1).orEmpty(),
-                    title = parts.getOrNull(2).orEmpty(),
-                )
-                "genre" -> CollectionKey.GenreKey(
-                    genre = parts.getOrNull(1).orEmpty(),
-                    title = parts.getOrNull(2).orEmpty(),
-                )
-                else -> null
-            }
-        }
-    },
+    save = { it.encodeForSaver() },
+    restore = { decodeCollectionKey(it) },
 )
 
 /**
