@@ -683,7 +683,7 @@ private fun sortLabel(order: SortOrder): String = stringResource(
  * ("{kind}|{arg1}|{arg2}|{title}") — small, fast, and human-debuggable
  * if it ever ends up in a SavedStateHandle dump.
  */
-private val CollectionKeySaver: Saver<CollectionKey?, String> = Saver(
+internal val CollectionKeySaver: Saver<CollectionKey?, String> = Saver(
     save = { key ->
         when (key) {
             null -> ""

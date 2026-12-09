@@ -32,6 +32,20 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!--
+        Network surface (SMB/FTP/WebDAV browsing and streaming,
+        HTTP/HLS/DASH/RTSP playback, HttpUrlProvider): without
+        INTERNET every socket fails with EACCES. INTERNET is a
+        normal (install-time) permission — NOT dangerous, so no
+        runtime request applies (project rule). ACCESS_NETWORK_STATE
+        is likewise normal/install-time; it currently arrives via
+        library manifest merge, and is declared explicitly here so
+        the merged permission set is stable and self-documenting.
+        No first-party code queries ConnectivityManager directly today.
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!--
         Phase 3 / Wave 3 / Round 3.5e — APK-form plugin signature.
         Same-signature APKs (i.e. the same developer key) can
         declare this permission in their own manifest and gain
