@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -100,7 +101,7 @@ internal fun VerticalBandSlider(
                     Modifier.semantics {
                         this.contentDescription = bandDescription.orEmpty()
                         progressBarRangeInfo = ProgressBarRangeInfo(
-                            currentValue = fraction,
+                            current = fraction,
                             range = 0f..1f,
                         )
                         if (!enabled) disabled()
