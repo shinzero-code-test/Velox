@@ -249,21 +249,12 @@ fun VideoPlayerScreen(
         }
     }
 
-    // D3 (device ANR cascade): the picker previously launched with the
-    // default "*/*" type, making the DocumentsProvider enumerate the
-    // whole (very large) /sdcard tree. Narrow to subtitle text types
-    // (Media3's mappings, plus text/* for providers that report .srt/
-    // .ass loosely) so provider work is bounded to plausible files.
+    // D3 (device ANR cascade): MIME types are supplied at launch()
+    // below (this contract takes no constructor args), narrowed to
+    // subtitle text types so the DocumentsProvider does not enumerate
+    // the whole (very large) /sdcard tree as it did under "*/*".
     val subtitlePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(
-            arrayOf(
-                "application/x-subrip",
-                "text/vtt",
-                "application/ttml+xml",
-                "text/x-ssa",
-                "text/*",
-            ),
-        ),
+        ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         uri?.let {
             val name = it.lastPathSegment?.substringAfterLast('/') ?: "subtitle"
@@ -680,13 +671,17 @@ fun VideoPlayerScreen(
             onTextTrackSelected = { viewModel.onSelectTrack(TrackType.TEXT, it) },
             onOpenSubtitleFile = {
                 showTracksSheet = false
+                // D3 narrowing: subtitle types only (Media3 mappings,
+                // plus text/* for providers that report .srt/.ass
+                // loosely). No "*/*"/"application/octet-stream" — those
+                // defeated the provider-work bound.
                 subtitlePicker.launch(
                     arrayOf(
                         "application/x-subrip",
                         "text/vtt",
                         "application/ttml+xml",
-                        "application/octet-stream",
-                        "*/*",
+                        "text/x-ssa",
+                        "text/*",
                     ),
                 )
             },
