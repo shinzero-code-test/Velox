@@ -1,7 +1,9 @@
 package com.exapps.velox.feature.player
 
+import android.content.Context
 import com.exapps.velox.core.common.util.LrcParser
 import com.exapps.velox.core.domain.model.MediaItem
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -14,7 +16,9 @@ import kotlinx.coroutines.withContext
  * not read yet; see PROGRESS.md for what's deferred.
  */
 @Singleton
-class LyricsLoader @Inject constructor() {
+class LyricsLoader @Inject constructor(
+    @ApplicationContext private val context: Context,
+) {
 
     data class Lyrics(
         /** Non-null when a synced .lrc was found (sorted by timestamp, no nulls). */
@@ -33,13 +37,17 @@ class LyricsLoader @Inject constructor() {
     }
 
     private fun loadUnsafe(item: MediaItem): Lyrics {
-        val folder = item.folderPath ?: return empty()
         val name = item.fileName ?: return empty()
         val base = File(name).nameWithoutExtension
+        if (base.isEmpty()) return empty()
 
-        val lrc = File(folder, "$base.lrc")
-        if (lrc.isFile) {
-            val parsed = LrcParser.parse(runCatching { lrc.readText() }.getOrDefault(""))
+        // D4: siblings are read through the MediaStore Files index
+        // (scoped storage denies direct File access to them). The
+        // resolver keeps a direct-File fallback internally. An .lrc
+        // that exists (even unreadable/empty) keeps the previous
+        // precedence: it wins over .txt and degrades to plain text.
+        SidecarResolver.readText(context, item, "$base.lrc")?.let { lrcText ->
+            val parsed = LrcParser.parse(lrcText)
             if (parsed.any { it.timeMs != null }) {
                 return Lyrics(syncedLines = parsed.filter { it.timeMs != null }, plainText = null)
             }
@@ -47,11 +55,8 @@ class LyricsLoader @Inject constructor() {
             return Lyrics(emptyList(), parsed.joinToString("\n") { it.text }.takeIf { it.isNotBlank() })
         }
 
-        val txt = File(folder, "$base.txt")
-        if (txt.isFile) {
-            val text = runCatching { txt.readText() }.getOrDefault("")
-            if (text.isNotBlank()) return Lyrics(emptyList(), text)
-        }
+        val text = SidecarResolver.readText(context, item, "$base.txt")
+        if (!text.isNullOrBlank()) return Lyrics(emptyList(), text)
 
         return empty()
     }

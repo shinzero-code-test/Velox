@@ -146,7 +146,7 @@ class DefaultTrackAnalysisService @Inject constructor(
                 // (A clear landing during the decode above also
                 // wins: nothing is persisted while suppressed.)
                 dao.clearChapters(mediaItemId)
-                if (!autoChaptersSuppressed && chapters.isNotEmpty()) {
+                val written = if (!autoChaptersSuppressed && chapters.isNotEmpty()) {
                     dao.upsertChapters(
                         chapters.map { chapter ->
                             TrackChapterEntity(
@@ -157,7 +157,13 @@ class DefaultTrackAnalysisService @Inject constructor(
                             )
                         },
                     )
+                    chapters.size
+                } else {
+                    0
                 }
+                // Success-path diagnosability (device D6): chapter
+                // detection previously failed silently end-to-end.
+                Log.i(TAG, "Chapter analysis for track $mediaItemId wrote $written chapters")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -216,6 +222,7 @@ class DefaultTrackAnalysisService @Inject constructor(
                     )
                 },
             )
+            Log.i(TAG, "Analysis for track $mediaItemId wrote ${result.chapters.size} chapters")
         }
     }
 

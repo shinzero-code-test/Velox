@@ -377,18 +377,29 @@ private fun StreamUrlField(onPlay: (String) -> Unit) {
     // (user:pass@, signed tokens), so the typed text must not enter
     // saved-instance state (same rationale as the server password).
     var url by remember { mutableStateOf("") }
-    OutlinedTextField(
-        value = url,
-        onValueChange = { url = it },
-        label = { Text(stringResource(R.string.network_stream_hint)) },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-        trailingIcon = {
-            IconButton(onClick = { if (url.isNotBlank()) onPlay(url) }, enabled = url.isNotBlank()) {
-                Icon(Icons.Filled.PlayArrow, contentDescription = stringResource(R.string.network_play))
-            }
-        },
-    )
+    Column {
+        OutlinedTextField(
+            value = url,
+            onValueChange = { url = it },
+            label = { Text(stringResource(R.string.network_stream_hint)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            trailingIcon = {
+                IconButton(onClick = { if (url.isNotBlank()) onPlay(url) }, enabled = url.isNotBlank()) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = stringResource(R.string.network_play))
+                }
+            },
+        )
+        // D1 UX mitigation (pairs with the cleartext network-security
+        // config): plain HTTP is unencrypted, so warn at the point of
+        // entry rather than only in settings/docs.
+        Text(
+            text = stringResource(R.string.network_stream_http_warning),
+            style = MaterialTheme.typography.bodySmall,
+            color = VeloxColors.OnSurfaceVariant,
+            modifier = Modifier.padding(top = VeloxSpacing.xs),
+        )
+    }
 }
 
 @Composable

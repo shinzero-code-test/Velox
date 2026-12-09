@@ -64,6 +64,21 @@ jobs:
       - name: Build, run unit tests & compile androidTest
         run: ./gradlew testDebugUnitTest assembleDebug :core:data:assembleDebugAndroidTest --stacktrace
 
+      # Installable debug APK for on-device retests without cutting a tag.
+      # This is the .debug variant (applicationIdSuffix ".debug" in
+      # app/build.gradle.kts), so it installs alongside — and keeps
+      # separate data from — any release install; destructive probes
+      # (e.g. permission revoke) must target this build. Success path
+      # only (no if: always()): if the build above failed there is no
+      # trustworthy APK to publish, and if-no-files-found: error keeps a
+      # missing output loud rather than silently artifact-less.
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
       # Room schemas: exportSchema=true and schemaDirectory are configured
       # in :core:data (build.gradle.kts / VeloxDatabase.kt), so the compile
       # above must have generated JSON under core/data/schemas/. Upload

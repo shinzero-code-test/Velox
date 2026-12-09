@@ -11,6 +11,7 @@
     <string name="network_test">اختبار الاتصال</string>
     <string name="network_recent">بثوث حديثة</string>
     <string name="network_stream_hint">رابط البث (http، HLS، DASH، RTSP…)</string>
+    <string name="network_stream_http_warning">بثوث HTTP العادية غير مشفرة — لا تستخدمها إلا على شبكة محلية موثوقة.</string>
     <string name="network_play">تشغيل</string>
     <string name="network_secure">استخدام HTTPS</string>
     <string name="network_field_name">الاسم</string>

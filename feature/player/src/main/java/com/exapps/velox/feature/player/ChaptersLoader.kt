@@ -1,7 +1,8 @@
 package com.exapps.velox.feature.player
 
+import android.content.Context
 import com.exapps.velox.core.domain.model.MediaItem
-import java.io.File
+import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +23,9 @@ import kotlinx.coroutines.withContext
  * is also accepted; anything before the first timestamp line is ignored.
  */
 @Singleton
-class ChaptersLoader @Inject constructor() {
+class ChaptersLoader @Inject constructor(
+    @ApplicationContext private val context: Context,
+) {
 
     data class Chapter(
         val timeMs: Long,
@@ -35,15 +38,18 @@ class ChaptersLoader @Inject constructor() {
     suspend fun load(item: MediaItem): List<Chapter> = withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { loadUnsafe(item) }.getOrDefault(emptyList()) }
 
     private fun loadUnsafe(item: MediaItem): List<Chapter> {
-        val folder = item.folderPath ?: return emptyList()
         val base = (item.fileName ?: return emptyList()).substringBeforeLast('.')
+        if (base.isEmpty()) return emptyList()
 
-        val file = File(folder, "$base.chapters.txt")
-        if (!file.isFile) return emptyList()
+        // D4: read through the MediaStore Files index like lyrics —
+        // direct File access to the sidecar is denied under scoped
+        // storage (the resolver keeps a direct-File fallback).
+        val lines = SidecarResolver.readText(context, item, "$base.chapters.txt")?.lines()
+            ?: return emptyList()
 
         val regex = Regex("""^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:\.(\d{1,3}))?\s*[-–—]?\s*(.+)$""")
 
-        return file.readLines().mapNotNull { line ->
+        return lines.mapNotNull { line ->
             val match = regex.find(line) ?: return@mapNotNull null
             val hours = match.groupValues[1].toLongOrNull() ?: 0L
             val minutes = match.groupValues[2].toLong()

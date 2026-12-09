@@ -4,6 +4,9 @@ import android.app.PictureInPictureParams
 import android.content.Context
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.util.Log
+import android.util.Rational
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -153,8 +156,22 @@ fun VideoPlayerScreen(
     val verticalMapping by viewModel.gestureVerticalDragMapping.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
-    val activity = context as? androidx.activity.ComponentActivity
+    // Unwrap theme-wrapper contexts: a plain `as? ComponentActivity`
+    // cast silently nulls under ContextThemeWrapper, which disabled
+    // the PiP button (and window access) entirely (device D7).
+    val activity = context.findActivity()
     val view = LocalView.current
+
+    // Publish auto-enter PiP params while a video is playing so the
+    // system engages PiP on Home/recent (Android 12+ mechanism;
+    // dumpsys showed autoEnterPipEnabled=false because nothing ever
+    // called setPictureInPictureParams). MainActivity.onUserLeaveHint
+    // remains the pre-S fallback.
+    LaunchedEffect(state.isPlaying, state.currentItem?.mediaType) {
+        if (state.isPlaying && state.currentItem?.mediaType == com.exapps.velox.core.domain.model.MediaType.VIDEO) {
+            runCatching { activity?.setPictureInPictureParams(buildVideoPipParams()) }
+        }
+    }
 
     var controlsVisible by remember { mutableStateOf(true) }
     var locked by remember { mutableStateOf(false) }
@@ -232,8 +249,21 @@ fun VideoPlayerScreen(
         }
     }
 
+    // D3 (device ANR cascade): the picker previously launched with the
+    // default "*/*" type, making the DocumentsProvider enumerate the
+    // whole (very large) /sdcard tree. Narrow to subtitle text types
+    // (Media3's mappings, plus text/* for providers that report .srt/
+    // .ass loosely) so provider work is bounded to plausible files.
     val subtitlePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
+        ActivityResultContracts.OpenDocument(
+            arrayOf(
+                "application/x-subrip",
+                "text/vtt",
+                "application/ttml+xml",
+                "text/x-ssa",
+                "text/*",
+            ),
+        ),
     ) { uri: Uri? ->
         uri?.let {
             val name = it.lastPathSegment?.substringAfterLast('/') ?: "subtitle"
@@ -495,7 +525,17 @@ fun VideoPlayerScreen(
                         contentDescription = stringResource(R.string.cd_pip),
                         enabled = pipSupported,
                         onClick = {
-                            activity?.enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+                            // D7: use the same 16:9 + auto-enter params
+                            // as the auto-PiP path (bare Builder().build()
+                            // had no aspect ratio/auto-enter configured).
+                            // Entering PiP does not dispose this
+                            // composition (configChanges covers the
+                            // transition), so the dispose-pause at the
+                            // top of this screen does not fire here.
+                            val entered = activity?.enterPictureInPictureMode(buildVideoPipParams()) == true
+                            if (!entered) {
+                                Log.w("VeloxVideo", "enterPictureInPictureMode returned false")
+                            }
                         },
                     )
                     VeloxGlassIconButton(
@@ -850,3 +890,28 @@ private fun TrackRow(track: PlayerTrack, onClick: () -> Unit, modifier: Modifier
         )
     }
 }
+
+/**
+ * Unwraps theme-wrapper contexts to the hosting Activity (mirrors the
+ * LibraryScreen helper fixed for the same cast-null bug). A plain
+ * `context as? ComponentActivity` silently nulls under
+ * `ContextThemeWrapper`, which left `activity` null here — disabling
+ * PiP entry, window/brightness access, and immersive-bar control.
+ */
+private tailrec fun Context.findActivity(): android.app.Activity? = when (this) {
+    is android.app.Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/**
+ * PiP params shared by the manual PiP button and the auto-enter
+ * publication while playing: the M6 16:9 aspect plus auto-enter on
+ * Android 12+ (S), so neither path letterboxes or relies on the
+ * deprecated bare-builder defaults (device D7).
+ */
+private fun buildVideoPipParams(): PictureInPictureParams =
+    PictureInPictureParams.Builder()
+        .setAspectRatio(Rational(16, 9))
+        .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAutoEnterEnabled(true) }
+        .build()

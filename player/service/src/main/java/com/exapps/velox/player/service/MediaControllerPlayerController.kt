@@ -4,6 +4,8 @@ import android.content.ComponentName
 import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
@@ -106,6 +108,9 @@ class MediaControllerPlayerController @Inject constructor(
 
     /** Bumped per reconnect so superseded connect attempts cannot assign a stale controller. Main-thread confined. */
     private var reconnectGeneration = 0
+
+    /** Count of natural AUTO item transitions this process; published as [PlaybackState.autoTransitionSerial]. Main-thread confined. */
+    private var autoTransitionSerial = 0L
 
     private val _state = MutableStateFlow(PlaybackState())
     override val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -414,6 +419,14 @@ class MediaControllerPlayerController @Inject constructor(
         if (scheme != null && scheme != "file" && scheme != "content") return null
         return withContext(Dispatchers.IO) {
             runCatching {
+                // D4: for content:// items, probe the MediaStore Files
+                // index first — direct File access to sidecars is
+                // denied under scoped storage. A hit attaches via its
+                // content URI; the File probe below remains as fallback
+                // (and the only path for file:// schemes).
+                if (scheme == "content") {
+                    resolveSidecarViaMediaStore(parsed, item)?.let { return@runCatching it }
+                }
                 val mediaPath = when (scheme) {
                     "content" -> queryMediaStoreDataPath(parsed)
                         ?: item.folderPath?.let { folder ->
@@ -441,14 +454,86 @@ class MediaControllerPlayerController @Inject constructor(
     }
 
     /**
-     * Resolves a MediaStore `content://.../media/<id>` URI to its `_data`
-     * file path (the same column the library scanner reads), or null when
-     * the URI is not a numeric audio/video media id or the row cannot be
-     * read. Callers always run this on IO (see [resolveSidecarSubtitle]).
+     * Probes the MediaStore Files index for a sidecar subtitle next to a
+     * `content://` media item, by `(RELATIVE_PATH, DISPLAY_NAME)` — the
+     * same resolution the lyrics/chapters sidecars use. Returns the
+     * first extension (in [SIDECAR_SUBTITLE_EXTENSIONS] order) with a
+     * Files row. Caller runs on IO (see [resolveSidecarSubtitle]).
      */
-    private fun queryMediaStoreDataPath(uri: Uri): String? {
-        val id = uri.lastPathSegment?.toLongOrNull() ?: return null
-        val segments = uri.pathSegments
+    private fun resolveSidecarViaMediaStore(contentUri: Uri, item: MediaItem): SidecarSubtitle? {
+        val row = queryMediaStoreRow(contentUri) ?: return null
+        val relativePath = row.second?.let { normalizeRelativePath(it) }
+            ?: row.first?.let { dataPath -> File(dataPath).parentFile?.let { deriveRelativePath(it.path) } }
+            ?: item.folderPath?.let { deriveRelativePath(it) }
+            ?: return null
+        val base = (row.first?.let { File(it).nameWithoutExtension }
+            ?: item.fileName?.let { File(it).nameWithoutExtension })
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        for (extension in SIDECAR_SUBTITLE_EXTENSIONS) {
+            val displayName = "$base.$extension"
+            val uri = findFileInMediaStore(displayName, relativePath) ?: continue
+            return SidecarSubtitle(
+                uri = uri.toString(),
+                mimeType = subtitleMimeTypeFor(displayName),
+                label = displayName,
+            )
+        }
+        return null
+    }
+
+    /** First Files-index row id for [displayName] under [relativePath] across volumes, as a content URI. */
+    private fun findFileInMediaStore(displayName: String, relativePath: String): Uri? {
+        for (collection in filesCollections()) {
+            val id = runCatching {
+                context.contentResolver.query(
+                    collection,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                    arrayOf(displayName, relativePath),
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getLong(0) else null
+                }
+            }.getOrNull() ?: continue
+            return ContentUris.withAppendedId(collection, id)
+        }
+        return null
+    }
+
+    /** Files-table collections for every external volume ("external" legacy name pre-API 29). */
+    private fun filesCollections(): List<Uri> {
+        val volumes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { MediaStore.getExternalVolumeNames(context) }.getOrNull().orEmpty()
+        } else {
+            emptyList()
+        }
+        return (if (volumes.isEmpty()) listOf("external") else volumes)
+            .map { volume -> MediaStore.Files.getContentUri(volume) }
+    }
+
+    private fun normalizeRelativePath(relativePath: String): String =
+        if (relativePath.isEmpty() || relativePath.endsWith('/')) relativePath else "$relativePath/"
+
+    /** Absolute directory under primary external storage → `RELATIVE_PATH` form; null outside it. */
+    private fun deriveRelativePath(dirPath: String): String? {
+        val root = Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+        val dir = dirPath.trimEnd('/')
+        if (dir.isEmpty()) return null
+        return when {
+            dir == root -> ""
+            dir.startsWith("$root/") -> normalizeRelativePath(dir.removePrefix("$root/"))
+            else -> null
+        }
+    }
+
+    /**
+     * Reads `(DATA, RELATIVE_PATH)` for a MediaStore media row. Either
+     * column may be absent (RELATIVE_PATH predates API 29 in practice);
+     * nulls are preserved rather than failing the lookup.
+     */
+    private fun queryMediaStoreRow(contentUri: Uri): Pair<String?, String?>? {
+        val id = contentUri.lastPathSegment?.toLongOrNull() ?: return null
+        val segments = contentUri.pathSegments
         val mediaUri = when {
             "video" in segments ->
                 ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
@@ -458,15 +543,25 @@ class MediaControllerPlayerController @Inject constructor(
         }
         return context.contentResolver.query(
             mediaUri,
-            arrayOf(MediaStore.MediaColumns.DATA),
+            arrayOf(MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.RELATIVE_PATH),
             null, null, null,
         )?.use { cursor ->
             if (!cursor.moveToFirst()) return null
-            val column = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
-            if (column < 0) return null
-            cursor.getString(column)
+            val dataColumn = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+            val dataPath = if (dataColumn >= 0) cursor.getString(dataColumn) else null
+            val relColumn = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val relativePath = if (relColumn >= 0) cursor.getString(relColumn) else null
+            dataPath to relativePath
         }
     }
+
+    /**
+     * Resolves a MediaStore `content://.../media/<id>` URI to its `_data`
+     * file path (the same column the library scanner reads), or null when
+     * the URI is not a numeric audio/video media id or the row cannot be
+     * read. Callers always run this on IO (see [resolveSidecarSubtitle]).
+     */
+    private fun queryMediaStoreDataPath(uri: Uri): String? = queryMediaStoreRow(uri)?.first
 
     /**
      * The position a fresh play of [item] should start at: the saved
@@ -522,8 +617,32 @@ class MediaControllerPlayerController @Inject constructor(
     override fun pause() { launchSerial { awaitController()?.pause() } }
     override fun resume() { launchSerial { awaitController()?.play() } }
     override fun seekTo(positionMs: Long) { launchSerial { awaitController()?.seekTo(positionMs) } }
-    override fun skipNext() { launchSerial { awaitController()?.seekToNextMediaItem() } }
-    override fun skipPrevious() { launchSerial { awaitController()?.seekToPreviousMediaItem() } }
+    override fun skipNext() { launchSerial { seekRelativeMediaItem(next = true) } }
+    override fun skipPrevious() { launchSerial { seekRelativeMediaItem(next = false) } }
+
+    /**
+     * Skips to the adjacent item via an explicit index seek (device D3:
+     * `seekToNextMediaItem()`/`seekToPreviousMediaItem()` were observed
+     * as no-ops while paused on every surface, while playing-state skips
+     * worked). The target index comes from `nextMediaItemIndex` /
+     * `previousMediaItemIndex`, which already account for repeat mode
+     * and shuffle exactly as the seek-to-next APIs do, so shuffle order
+     * is preserved. The explicit `seekTo(index, 0)` is the core
+     * COMMAND_SEEK_TO_MEDIA_ITEM path and works paused; state is then
+     * force-published so the UI advances even if listener ordering
+     * races the seek. Play/pause intent is untouched: skipping never
+     * starts or stops playback by itself.
+     */
+    private suspend fun seekRelativeMediaItem(next: Boolean) {
+        val c = awaitController() ?: return
+        val hasTarget = if (next) c.hasNextMediaItem() else c.hasPreviousMediaItem()
+        if (!hasTarget) return
+        val target = if (next) c.nextMediaItemIndex else c.previousMediaItemIndex
+        if (target !in 0 until c.mediaItemCount) return
+        if (c.playbackState == Player.STATE_IDLE) c.prepare()
+        c.seekTo(target, 0L)
+        syncStateFromController()
+    }
 
     override fun setShuffleEnabled(enabled: Boolean) {
         _state.update { it.copy(shuffleEnabled = enabled) }
@@ -750,6 +869,17 @@ class MediaControllerPlayerController @Inject constructor(
                 if (it.loopStartMs != null || it.loopEndMs != null)
                     it.copy(loopStartMs = null, loopEndMs = null)
                 else it
+            }
+            // Deterministic natural-end signal for consumers (the
+            // end-of-track sleep timer): only AUTO transitions bump the
+            // serial. REPEAT (repeat-one loop), SEEK (manual skip/seek)
+            // and PLAYLIST_CHANGED deliberately do not — see
+            // PlaybackState.autoTransitionSerial. syncStateFromController
+            // below preserves the field (it copies the current state).
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                autoTransitionSerial++
+                val serial = autoTransitionSerial
+                _state.update { it.copy(autoTransitionSerial = serial) }
             }
             syncStateFromController()
         }

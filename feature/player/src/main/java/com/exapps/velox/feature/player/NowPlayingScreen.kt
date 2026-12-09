@@ -964,7 +964,7 @@ private fun MarkersSheet(
                 TextButton(onClick = { onAddBookmark(currentPositionMs) }) { Text(stringResource(R.string.markers_add)) }
             }
             if (bookmarks.isEmpty()) {
-                Text(stringResource(R.string.lyrics_none), style = VeloxTheme.typography.bodyMedium, color = VeloxColors.OnSurfaceVariant)
+                Text(stringResource(R.string.markers_none), style = VeloxTheme.typography.bodyMedium, color = VeloxColors.OnSurfaceVariant)
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(VeloxSpacing.xs)) {
                     itemsIndexed(bookmarks, key = { _, b -> b.id }) { _, bookmark ->

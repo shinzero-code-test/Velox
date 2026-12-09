@@ -92,11 +92,23 @@ class NowPlayingViewModel @Inject constructor(
     private var watchedLastDurationMs: Long = 0L
     private var watchedLastEnded: Boolean = false
 
+    /**
+     * [PlaybackState.autoTransitionSerial] as of the last arm. A change
+     * while END_OF_TRACK is armed means the watched item finished
+     * naturally and playback auto-advanced (Media3 AUTO transition) —
+     * the deterministic end-of-track signal; the snapshot-proximity
+     * logic below remains only as a fallback for that path.
+     */
+    private var watchedAutoTransitionSerial: Long = 0L
+
     init {
         // Sleep-timer watch: end-of-track fires only on a natural finish of
         // the watched track (M11), and end-of-queue fires when the last item
-        // is at ENDED. Manual skipNext/skipPrevious changes `currentItem.id`
-        // without the watched track having ended, so a transition-by-id
+        // is at ENDED. The primary natural-finish signal is the AUTO
+        // transition serial (see watchedAutoTransitionSerial); the snapshot
+        // below remains as a fallback for the no-advance ENDED case.
+        // Manual skipNext/skipPrevious changes `currentItem.id` without the
+        // watched track having ended, so a transition-by-id
         // approach alone would cancel the timer on every user-initiated skip;
         // the snapshot above is what separates the two cases. The previous
         // watcher additionally required the *new* item to already report
@@ -116,7 +128,16 @@ class NowPlayingViewModel @Inject constructor(
                 when (_sleepTimer.value) {
                     SleepTimerOption.END_OF_TRACK -> {
                         val currentId = playback.currentItem?.id
-                        if (currentId == null) {
+                        if (playback.autoTransitionSerial != watchedAutoTransitionSerial) {
+                            // The watched item ended naturally and Media3
+                            // auto-advanced (serial bump). Pause on the
+                            // item playback just advanced *to* — that is
+                            // what "end of track" means — and disarm.
+                            // Repeat-one loops and manual skips never bump
+                            // the serial, so neither can fire this.
+                            playerController.pause()
+                            setSleepTimer(SleepTimerOption.OFF)
+                        } else if (currentId == null) {
                             // No current item: keep the watch as it stands.
                         } else if (watchedTrackId == null) {
                             watchedTrackId = currentId
@@ -256,6 +277,7 @@ class NowPlayingViewModel @Inject constructor(
                 watchedLastPositionMs = 0L
                 watchedLastDurationMs = 0L
                 watchedLastEnded = false
+                watchedAutoTransitionSerial = state.value.autoTransitionSerial
                 _sleepTimer.value = SleepTimerOption.OFF
                 playerController.setVolume(1f) // reset any in-progress fade
                 return
@@ -266,6 +288,7 @@ class NowPlayingViewModel @Inject constructor(
                 sleepTimerJob = null
                 _sleepTimer.value = option
                 watchedTrackId = state.value.currentItem?.id
+                watchedAutoTransitionSerial = state.value.autoTransitionSerial
                 recordWatchedSnapshot(state.value)
                 playerController.setVolume(1f) // reset any in-progress fade
                 return
@@ -282,6 +305,7 @@ class NowPlayingViewModel @Inject constructor(
         _sleepTimer.value = option
         sleepTimerJob?.cancel()
         watchedTrackId = state.value.currentItem?.id
+        watchedAutoTransitionSerial = state.value.autoTransitionSerial
         recordWatchedSnapshot(state.value)
         playerController.setVolume(1f) // reset any in-progress fade
 

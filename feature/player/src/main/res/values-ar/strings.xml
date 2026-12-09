@@ -62,6 +62,7 @@
     <string name="chapter_auto_badge">تلقائي</string>
     <string name="markers_clear_auto_chapters">مسح جميع الفصول المكتشفة تلقائيًا</string>
     <string name="markers_add">إضافة عند الموضع</string>
+    <string name="markers_none">لا توجد علامات مرجعية بعد</string>
     <string name="cd_favorite_toggle">تبديل المفضلة</string>
     <string name="cd_delete_marker">حذف العلامة</string>
 </resources>

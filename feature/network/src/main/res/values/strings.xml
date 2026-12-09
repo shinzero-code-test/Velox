@@ -11,6 +11,7 @@
     <string name="network_test">Test connection</string>
     <string name="network_recent">Recent streams</string>
     <string name="network_stream_hint">Stream URL (http, HLS, DASH, RTSP…)</string>
+    <string name="network_stream_http_warning">Plain HTTP streams are not encrypted — only use them on a trusted local network.</string>
     <string name="network_play">Play</string>
     <string name="network_secure">Use HTTPS</string>
     <string name="network_field_name">Name</string>

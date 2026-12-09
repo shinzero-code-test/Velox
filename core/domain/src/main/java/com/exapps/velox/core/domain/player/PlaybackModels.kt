@@ -30,4 +30,15 @@ data class PlaybackState(
     /** Phase 2 "A-B repeat": active loop region in ms; null end = waiting for B. */
     val loopStartMs: Long? = null,
     val loopEndMs: Long? = null,
+    /**
+     * Monotonic count of *natural* (AUTO) media-item transitions in this
+     * process, bumped by the player service only when Media3 reports
+     * `MEDIA_ITEM_TRANSITION_REASON_AUTO`. Repeat-one loops
+     * (`REASON_REPEAT`), manual skips/seeks (`REASON_SEEK`) and playlist
+     * changes (`REASON_PLAYLIST_CHANGED`) do not bump it. Consumers that
+     * must react to "the previous item finished on its own" (the
+     * end-of-track sleep timer) watch for a change instead of inferring
+     * it from position snapshots, which race the 500 ms poll.
+     */
+    val autoTransitionSerial: Long = 0L,
 )

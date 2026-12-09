@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    D1 (v1.11.1 gate follow-up): cleartext opt-in for a LAN media player.
+
+    Velox connects only to servers/URLs the user configures (saved
+    SMB/FTP/WebDAV servers, pasted http(s) stream URLs). Plaintext
+    LAN protocols are already accepted by design — FTP and SMB have
+    no TLS layer at all — and many home NAS/media servers only speak
+    http. With targetSdk 36 the platform default denies cleartext
+    outright, which made every user-entered http:// stream fail
+    (CLEARTEXT, device-test D1). Android's Network Security
+    Configuration cannot express "private/LAN ranges only", so
+    cleartext is permitted globally here; https remains the default
+    whenever the server supports it (davs://, secure WebDAV, https
+    stream URLs are unaffected). Same accepted-risk class as
+    plaintext FTP/SMB. Revocation path: future per-server scheme
+    enforcement (prefer/require https per saved server) — see the
+    D1 addendum in tmp/review/audit-v111-security-gate.md.
+
+    Trust anchors are pinned explicitly to the platform default for
+    apps targeting API 24+ (system CAs only; user-added CAs are NOT
+    trusted — verified against developer.android.com Network
+    Security Configuration documentation: the default base-config
+    for API 28+ is cleartextTrafficPermitted="false" with system
+    trust anchors, and values not set inherit platform defaults).
+    Enabling cleartext therefore expands no TLS trust: self-signed
+    LAN https endpoints fail closed exactly as before this file.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

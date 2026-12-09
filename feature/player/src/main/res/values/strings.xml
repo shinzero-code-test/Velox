@@ -69,6 +69,7 @@
     <!-- Phase 3 / Wave 3 / Round 3.5e — bulk-delete auto chapters. -->
     <string name="markers_clear_auto_chapters">Clear all auto-detected chapters</string>
     <string name="markers_add">Add at position</string>
+    <string name="markers_none">No bookmarks yet</string>
     <string name="cd_favorite_toggle">Toggle favourite</string>
     <string name="cd_delete_marker">Delete bookmark</string>
 </resources>

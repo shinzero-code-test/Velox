@@ -1,5 +1,10 @@
 package com.exapps.velox.core.data.repository
 
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -20,9 +25,11 @@ import com.exapps.velox.core.domain.model.MediaType
 import com.exapps.velox.core.domain.model.SortOrder
 import com.exapps.velox.core.domain.recommendation.RecommendationEngine
 import com.exapps.velox.core.domain.repository.MediaLibraryRepository
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import androidx.room.withTransaction
 import kotlinx.coroutines.flow.map
@@ -33,6 +40,9 @@ import javax.inject.Singleton
 
 @Singleton
 class MediaLibraryRepositoryImpl @Inject constructor(
+    // D2 (v1.11.1): the rescan permission gate needs the application
+    // context to probe ContextCompat.checkSelfPermission before scanning.
+    @ApplicationContext private val context: Context,
     private val mediaItemDao: MediaItemDao,
     private val albumDao: AlbumDao,
     private val artistDao: ArtistDao,
@@ -157,6 +167,32 @@ class MediaLibraryRepositoryImpl @Inject constructor(
     }
 
     override suspend fun rescanLibrary() = withContext(ioDispatcher) {
+        // D2 (device-test v1.11.0, fixed v1.11.1) — gate 1, permission:
+        // check BEFORE scanning or touching the database. Revoking
+        // READ_MEDIA_AUDIO makes the audio query return an empty (not null)
+        // cursor, which the scanner legitimately reports as an empty list.
+        // Combined with a still-granted VIDEO result that empty audio list
+        // was non-empty overall, so the stale-set deletion below deleted
+        // every audio row (favourites/play stats/tag edits with them) and
+        // the restore pass had nothing left to restore onto. On API 33+
+        // READ_MEDIA_AUDIO alone authorises a rescan — a VIDEO-only grant
+        // is insufficient, audio being the primary library type; pre-33
+        // the gate is READ_EXTERNAL_STORAGE (see RescanGuard.kt). Denied
+        // means: log, mutate nothing, and do not write HAS_SCANNED.
+        val requiredPermission = requiredMediaPermissionForSdk(Build.VERSION.SDK_INT)
+        val permissionGranted = ContextCompat.checkSelfPermission(
+            context,
+            requiredPermission,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!permissionGranted) {
+            Log.w(
+                TAG,
+                "Rescan aborted: required media permission $requiredPermission not granted; " +
+                    "library left unchanged (D2)",
+            )
+            return@withContext
+        }
+
         // B03 (audit v1.11): scan BEFORE opening the transaction. The scanner
         // throws when either per-type query fails (null cursor / provider
         // error — see MediaStoreScanner.scan), which aborts the rescan here:
@@ -166,6 +202,33 @@ class MediaLibraryRepositoryImpl @Inject constructor(
         // cursors present, zero rows) still flows through, with the protective
         // empty-result skip on deletion preserved.
         val result = scanner.scan()
+
+        // D2 — gate 2, suspect-empty (defence in depth): both type-lists
+        // empty on a library that has scanned before and currently holds
+        // rows is far more likely a filtered/failed scan than a user who
+        // deleted every file, so abort before opening the transaction —
+        // no deletes, no upserts, no HAS_SCANNED rewrite. The per-type
+        // counts come from the scanned entities' mediaType; a fresh
+        // install (never scanned, nothing stored) falls through and records
+        // its first successful scan as before.
+        val scannedAudioCount = result.mediaItems.count { it.mediaType == MediaType.AUDIO.name }
+        val scannedVideoCount = result.mediaItems.count { it.mediaType == MediaType.VIDEO.name }
+        if (
+            shouldAbortRescan(
+                hasRequiredMediaPermission = true,
+                scannedAudioCount = scannedAudioCount,
+                scannedVideoCount = scannedVideoCount,
+                hasScannedBefore = preferencesDataStore.data.first()[HAS_SCANNED_KEY] ?: false,
+                existingMediaCount = mediaItemDao.count(),
+            )
+        ) {
+            Log.w(
+                TAG,
+                "Rescan aborted: suspect-empty scan (audio=$scannedAudioCount, video=$scannedVideoCount) " +
+                    "against a previously scanned, non-empty library; all rows kept (D2)",
+            )
+            return@withContext
+        }
 
         // M3 (data-layer review): snapshot → upsert → delete → restore spans many
         // statements. A concurrent recordPlayed between snapshot and restore used to
@@ -250,6 +313,8 @@ class MediaLibraryRepositoryImpl @Inject constructor(
         preferencesDataStore.data.map { it[HAS_SCANNED_KEY] ?: false }
 
     private companion object {
+        const val TAG = "VeloxLibrary"
+
         val HAS_SCANNED_KEY = booleanPreferencesKey("has_scanned_library")
 
         /** M5: cap for play_history table (enforced after each insert). */

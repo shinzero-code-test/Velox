@@ -85,11 +85,18 @@ class ChapterDetector @Inject constructor() {
 
         // 2. Cluster breakpoints that are within `minChapterMs`
         // of each other — keep the *first* one in each cluster.
+        // `last` starts null rather than Long.MIN_VALUE: with
+        // Long.MIN_VALUE the first subtraction overflows and wraps
+        // negative, so `>= minChapterMs` was false for the first
+        // breakpoint — and since `last` only updates on acceptance,
+        // for every breakpoint. That silently produced zero chapters
+        // on every track (device-verified D6).
         val chapters = mutableListOf<Chapter>()
         var index = 0
-        var last = Long.MIN_VALUE
+        var last: Long? = null
         for (bp in breakpoints) {
-            if (bp - last >= minChapterMs) {
+            val previous = last
+            if (previous == null || bp - previous >= minChapterMs) {
                 chapters += Chapter(
                     mediaItemId = mediaItemId,
                     index = index,
