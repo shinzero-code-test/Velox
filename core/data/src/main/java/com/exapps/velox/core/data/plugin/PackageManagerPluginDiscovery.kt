@@ -60,7 +60,7 @@ class PackageManagerPluginDiscovery @Inject constructor(
         // shape for a provider.)
         val matches = runCatching {
             context.packageManager.queryIntentServices(intent, flags)
-        }.getOrNull() ?: return emptyList()
+        }.getOrNull() ?: return@withContext emptyList()
 
         val results = mutableListOf<MediaSourceProvider>()
         for (resolveInfo in matches) {
@@ -75,7 +75,7 @@ class PackageManagerPluginDiscovery @Inject constructor(
             val provider = instantiate(className, packageName) ?: continue
             results += provider
         }
-        return results
+        results
     }
 
     /**
