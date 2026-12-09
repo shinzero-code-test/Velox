@@ -1,6 +1,7 @@
 package com.exapps.velox.core.ui.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import com.exapps.velox.core.domain.theme.LocalizedText
 import com.exapps.velox.core.domain.theme.ThemeDefinition
 import com.exapps.velox.core.domain.theme.ThemeTokens
@@ -10,7 +11,11 @@ import org.junit.Test
 /**
  * Phase 3 / Milestone 2 — Theme engine. Pure-Kotlin contract tests
  * for the theme resolver. These don't touch Compose runtime; the
- * resolved values are [Color]s whose .value field we assert on.
+ * resolved values are [Color]s, asserted via [toArgb] rather than
+ * the packed [Color.value] bits: for sRGB colours Compose stores
+ * the ARGB int in the HIGH 32 bits of `value` (low 32 bits hold the
+ * colour-space id, zero for sRGB), so masking the low bits would
+ * assert on the wrong half.
  */
 class ThemeSpecTest {
 
@@ -50,10 +55,8 @@ class ThemeSpecTest {
         )
         // AMOLED off: the theme's tokens win.
         val off = resolveThemeSpec(theme, accent = VeloxColors.Accent, amoled = false)
-        // 0xFFFFFFFF
-        assertEquals(0xFFFFFFFFL, off.background.value.toLong() and 0xFFFFFFFFL)
-        // 0xFFEEEEEE
-        assertEquals(0xFFEEEEEEL, off.surface.value.toLong() and 0xFFFFFFFFL)
+        assertEquals(0xFFFFFFFF.toInt(), off.background.toArgb())
+        assertEquals(0xFFEEEEEE.toInt(), off.surface.toArgb())
         // AMOLED on: tokens bypassed, the AMOLED palette wins.
         val on = resolveThemeSpec(theme, accent = VeloxColors.Accent, amoled = true)
         assertEquals(VeloxColors.AmoledBackground, on.background)
@@ -127,9 +130,9 @@ class ThemeSpecTest {
     fun `parseColorOr handles both 6 and 8 hex digits`() {
         // 6-digit form gets an alpha of 0xFF prepended.
         val s6 = "#2EE6A6".parseColorOr(Color.Black)
-        assertEquals(0xFF2EE6A6L, s6.value.toLong() and 0xFFFFFFFFL)
+        assertEquals(0xFF2EE6A6.toInt(), s6.toArgb())
         // 8-digit form preserves the alpha.
         val s8 = "#802EE6A6".parseColorOr(Color.Black)
-        assertEquals(0x802EE6A6L, s8.value.toLong() and 0xFFFFFFFFL)
+        assertEquals(0x802EE6A6.toInt(), s8.toArgb())
     }
 }

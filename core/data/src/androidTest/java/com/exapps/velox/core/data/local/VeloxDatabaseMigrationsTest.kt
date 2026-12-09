@@ -1,5 +1,6 @@
 package com.exapps.velox.core.data.local
 
+import androidx.room.migration.AutoMigrationSpec
 import androidx.room.testing.MigrationTestHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -29,6 +30,11 @@ class VeloxDatabaseMigrationsTest {
     val helper: MigrationTestHelper = MigrationTestHelper(
         InstrumentationRegistry.getInstrumentation(),
         VeloxDatabase::class.java,
+        // Room 2.8.4: the databaseClass constructor takes the provided
+        // auto-migration specs as its third argument. VeloxDatabase uses
+        // manual migrations only (ALL_DATABASE_MIGRATIONS), so the list is
+        // empty; schema validation still runs via runMigrationsAndValidate.
+        emptyList<AutoMigrationSpec>(),
         FrameworkSQLiteOpenHelperFactory(),
     )
 
