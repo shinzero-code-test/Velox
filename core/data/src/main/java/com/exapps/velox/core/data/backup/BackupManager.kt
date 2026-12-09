@@ -182,9 +182,14 @@ class BackupManager @Inject constructor(
             throw IllegalStateException("Backup format v${payload.formatVersion} is newer than this app supports")
         }
 
+        // B02 (audit v1.11): playlist member ids must join the known-id union —
+        // a track that is only in a playlist (never favourited, played or
+        // bookmarked) otherwise fails the filter below and its playlist
+        // restores empty.
         val knownTrackIds = payload.favoriteIds
             .plus(payload.playHistory.map { it.first })
             .plus(payload.bookmarks.map { it.mediaItemId })
+            .plus(payload.playlists.flatMap { it.mediaItemIds })
             .distinct()
             // C2 (data-layer review): chunk to stay under SQLite's bind-variable cap
             // and skip the query entirely for empty payloads (`IN ()` is invalid SQL).

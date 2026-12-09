@@ -49,10 +49,23 @@ class ChapterDetector @Inject constructor() {
         sampleRate: Int,
         trackDurationMs: Long,
         minChapterMs: Long = 30_000L,
-    ): List<Chapter> {
-        if (pcm.isEmpty() || sampleRate <= 0 || trackDurationMs <= 0) return emptyList()
+    ): List<Chapter> = detect(mediaItemId, pcm.toShortLE(), sampleRate, trackDurationMs, minChapterMs)
 
-        val samples = pcm.toShortLE()
+    /**
+     * ShortArray form of [detect]: same RMS-delta breakpoints and
+     * clustering, without the `ShortArray` → `ByteArray` → `ShortArray`
+     * round trip the decoder pipeline used to pay. The ByteArray overload
+     * above delegates here so both paths share one implementation.
+     */
+    fun detect(
+        mediaItemId: Long,
+        samples: ShortArray,
+        sampleRate: Int,
+        trackDurationMs: Long,
+        minChapterMs: Long = 30_000L,
+    ): List<Chapter> {
+        if (samples.isEmpty() || sampleRate <= 0 || trackDurationMs <= 0) return emptyList()
+
         val windowSizeMs = 50
         val windowSizeSamples = (sampleRate * windowSizeMs / 1000).coerceAtLeast(1)
         val windows = computeWindows(samples, windowSizeSamples, sampleRate)

@@ -14,8 +14,8 @@ android {
         applicationId = "com.exapps.velox"
         minSdk = 26
         targetSdk = 36
-        versionCode = 28
-        versionName = "1.10.0"
+        versionCode = 29
+        versionName = "1.11.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"    }
 
@@ -96,7 +96,6 @@ dependencies {
     implementation(project(":feature:playlists"))
     implementation(project(":feature:settings"))
     implementation(project(":feature:equalizer"))
-    implementation(project(":feature:subtitles"))
     implementation(project(":feature:network"))
 
     // Player

@@ -9,12 +9,15 @@ import com.exapps.velox.core.domain.model.PlaylistDetail
 import com.exapps.velox.core.domain.repository.PlaylistRepository
 import com.exapps.velox.core.domain.usecase.PlayMediaUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -76,15 +79,54 @@ class PlaylistsViewModel @Inject constructor(
     fun playlistDetailFor(playlistId: Long): kotlinx.coroutines.flow.Flow<PlaylistDetail?> =
         playlistRepository.observePlaylistDetail(playlistId)
 
+    /**
+     * H-2: the two-pane detail stream, hoisted out of composition.
+     * The screen previously rebuilt `playlistDetailFor(id).stateIn(
+     * rememberCoroutineScope(), Eagerly)` on every recomposition,
+     * leaking one eager Room collection per rebuild (never
+     * cancelled) and flashing Loading each time. Here the selection
+     * is a plain StateFlow and `flatMapLatest` cancels the previous
+     * id's collection the moment the selection changes; the single
+     * `stateIn(viewModelScope, WhileSubscribed)` lives as long as
+     * the ViewModel.
+     */
+    private val _selectedPlaylistId = MutableStateFlow<Long?>(null)
+
+    fun onPlaylistSelected(playlistId: Long?) {
+        _selectedPlaylistId.value = playlistId
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val selectedPlaylistDetail: StateFlow<ScreenState<PlaylistDetail>> =
+        _selectedPlaylistId.flatMapLatest { playlistId ->
+            if (playlistId == null) {
+                flowOf<ScreenState<PlaylistDetail>>(ScreenState.Loading)
+            } else {
+                playlistRepository.observePlaylistDetail(playlistId)
+                    .map<PlaylistDetail, ScreenState<PlaylistDetail>> { ScreenState.Content(it) }
+            }
+        }
+            .catch { emit(ScreenState.Error(it.message)) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ScreenState.Loading)
+
     fun isSystemPlaylist(playlistId: Long): Boolean = playlistId < 0
 
-    fun onPlaylistPlayAll(playlistId: Long, shuffle: Boolean) {
+    fun onPlaylistPlayAll(
+        playlistId: Long,
+        shuffle: Boolean,
+        onPlaybackStarted: (MediaItem) -> Unit = {},
+    ) {
         viewModelScope.launch {
             val detail = playlistRepository.observePlaylistDetail(playlistId).first()
             val tracks = detail.tracks
             if (tracks.isEmpty()) return@launch
             val queue = if (shuffle) tracks.shuffled() else tracks
             playMedia(queue.first(), queue)
+            // The shuffle pick is only known here, after the queue
+            // is built, so the started item is reported back for
+            // navigation (audio vs video routing needs the actual
+            // playing item, especially its id for video).
+            onPlaybackStarted(queue.first())
         }
     }
 

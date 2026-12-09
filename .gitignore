@@ -19,3 +19,5 @@ tmp/
 /gradle/wrapper/gradle-wrapper.jar
 AGENTS.md
 .opencode/
+# Local agent tooling state (hook snapshots, session reports) — not source.
+.mimosa/

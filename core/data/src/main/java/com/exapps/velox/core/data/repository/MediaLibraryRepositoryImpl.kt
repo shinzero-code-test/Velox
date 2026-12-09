@@ -157,24 +157,43 @@ class MediaLibraryRepositoryImpl @Inject constructor(
     }
 
     override suspend fun rescanLibrary() = withContext(ioDispatcher) {
+        // B03 (audit v1.11): scan BEFORE opening the transaction. The scanner
+        // throws when either per-type query fails (null cursor / provider
+        // error — see MediaStoreScanner.scan), which aborts the rescan here:
+        // no transaction is opened, no row is deleted for any type, the
+        // user-metadata snapshot/restore never runs, and HAS_SCANNED below is
+        // never written. A successful scan of a genuinely empty library (both
+        // cursors present, zero rows) still flows through, with the protective
+        // empty-result skip on deletion preserved.
+        val result = scanner.scan()
+
         // M3 (data-layer review): snapshot → upsert → delete → restore spans many
         // statements. A concurrent recordPlayed between snapshot and restore used to
         // be overwritten by the stale snapshot, and a mid-way crash left the tables
         // torn — run the whole DB portion as one transaction.
         database.withTransaction {
             // H1 (data-layer review): snapshot EVERY row (see getUserMetadataSnapshot)
-            // so tag-editor-only overrides survive the REPLACE-upsert too.
+            // so tag-editor-only overrides survive the whole-row upsert too.
             val userMetadata = mediaItemDao.getUserMetadataSnapshot()
+            val existingMediaIds = userMetadata.map { it.id }
 
-            val result = scanner.scan()
             mediaItemDao.upsertAll(result.mediaItems)
 
             // C2 (data-layer review): empty scan results previously produced invalid
             // `NOT IN ()` SQL and silently aborted the whole rescan. Skip deletion on
             // an empty result set — that's protective against transient MediaStore
             // failures rather than destructive.
+            // B05 (audit v1.11): never chunk a NOT IN list (each chunk would delete
+            // everything outside it). Compute the stale set in Kotlin and delete it
+            // chunked, mirroring BackupManager's ≤900-id chunking.
             val mediaIds = result.mediaItems.map { it.id }
-            if (mediaIds.isNotEmpty()) mediaItemDao.deleteMissing(mediaIds)
+            if (mediaIds.isNotEmpty()) {
+                val scannedIds = mediaIds.toSet()
+                existingMediaIds
+                    .filterNot { it in scannedIds }
+                    .chunked(DELETE_ID_CHUNK_SIZE)
+                    .forEach { staleIds -> mediaItemDao.deleteByIds(staleIds) }
+            }
 
             userMetadata.forEach { meta ->
                 if (mediaIds.isEmpty() || mediaIds.contains(meta.id)) {
@@ -192,11 +211,23 @@ class MediaLibraryRepositoryImpl @Inject constructor(
 
             albumDao.upsertAll(result.albums)
             val albumIds = result.albums.map { it.id }
-            if (albumIds.isNotEmpty()) albumDao.deleteMissing(albumIds)
+            if (albumIds.isNotEmpty()) {
+                val scannedAlbumIds = albumIds.toSet()
+                albumDao.getAllIds()
+                    .filterNot { it in scannedAlbumIds }
+                    .chunked(DELETE_ID_CHUNK_SIZE)
+                    .forEach { staleIds -> albumDao.deleteByIds(staleIds) }
+            }
 
             artistDao.upsertAll(result.artists)
             val artistIds = result.artists.map { it.id }
-            if (artistIds.isNotEmpty()) artistDao.deleteMissing(artistIds)
+            if (artistIds.isNotEmpty()) {
+                val scannedArtistIds = artistIds.toSet()
+                artistDao.getAllIds()
+                    .filterNot { it in scannedArtistIds }
+                    .chunked(DELETE_ID_CHUNK_SIZE)
+                    .forEach { staleIds -> artistDao.deleteByIds(staleIds) }
+            }
         }
         preferencesDataStore.edit { it[HAS_SCANNED_KEY] = true }
         Unit
@@ -223,6 +254,11 @@ class MediaLibraryRepositoryImpl @Inject constructor(
 
         /** M5: cap for play_history table (enforced after each insert). */
         const val PLAY_HISTORY_KEEP_MOST_RECENT = 500
+
+        /** B05 (audit v1.11): max ids per DELETE … IN (…) statement, mirroring
+         * BackupManager's chunking — stays under SQLite's pre-3.32
+         * 999 host-parameter limit on a whole-library stale set. */
+        const val DELETE_ID_CHUNK_SIZE = 900
     }
 }
 

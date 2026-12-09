@@ -13,9 +13,10 @@ package com.exapps.velox.core.domain.plugin
  *
  * Implementations live in `:core:data` and bind the registry via
  * Hilt. They collect built-in providers (SMB / FTP / WebDAV / HTTP)
- * and first-party plugins; APK-form discovery ([PluginDiscovery])
- * is a Round 1.5 / 3.5d addition that v1.8.0 ships the interface
- * for but the empty implementation.
+ * and first-party plugins, merged with APK-form discovery
+ * ([PluginDiscovery]) — discovered providers are cached once and
+ * routed by scheme, first-party winning on duplicates (audit
+ * finding 1a, v1.11.0).
  */
 interface PluginRegistry {
 

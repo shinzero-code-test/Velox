@@ -81,6 +81,14 @@ class AndroidAudioEffectsController @Inject constructor(
     @Volatile
     private var dirtyInSession = false
 
+    /**
+     * Bumped by every setter (under [lock]). The post-attach flush snapshots
+     * this alongside the state it writes, so it can clear [dirtyInSession]
+     * only when no edit landed while the DataStore write was in flight —
+     * otherwise that edit was never in the flushed snapshot.
+     */
+    private var editSequence: Long = 0L
+
     /** Called by [VeloxExoPlayerFactory]'s listener whenever the session id is set or changes. */
     fun attachToAudioSession(sessionId: Int) {
         if (sessionId == 0) return
@@ -92,12 +100,13 @@ class AndroidAudioEffectsController @Inject constructor(
             thisGeneration = generation
             releaseEffectsLocked()
             runCatching {
-                val eq = Equalizer(/* priority = */ 0, sessionId)
-                val bass = BassBoost(0, sessionId)
-                val virt = Virtualizer(0, sessionId)
-                equalizer = eq
-                bassBoost = bass
-                virtualizer = virt
+                // Assign each field as soon as it is constructed: if a
+                // later constructor throws, the already-created effects
+                // are reachable by releaseEffectsLocked() (next attach
+                // or release()) instead of leaking as unreachable locals.
+                equalizer = Equalizer(/* priority = */ 0, sessionId)
+                bassBoost = BassBoost(0, sessionId)
+                virtualizer = Virtualizer(0, sessionId)
                 applyDesiredToHardwareLocked()
                 publishStateLocked()
             }
@@ -170,13 +179,26 @@ class AndroidAudioEffectsController @Inject constructor(
                     presetId = activePresetId,
                     bassStrength = bassStrength,
                     virtualizerStrength = virtualizerStrength,
+                    editSequence = editSequence,
                     canonical = EqualizerPreset.NORMAL.frequenciesHz.map { freqHz ->
                         bands.minBy { abs(it.centerFrequencyMilliHz / 1000.0 - freqHz) }
                             ?.let { desiredBandLevels[it.index] ?: it.levelMillibel } ?: 0
                     },
                 )
             }
-            persistSnapshot(snapshot)
+            if (persistSnapshot(snapshot)) {
+                // The flush reached DataStore: clear the dirty flag
+                // under lock (generation-checked) so later attaches
+                // take the restore branch instead of re-flushing —
+                // and, previously, skipping the restore entirely and
+                // overwriting a same-process backup-restored curve
+                // with stale in-memory state on the next attach.
+                synchronized(lock) {
+                    if (generation == seenGeneration && editSequence == snapshot.editSequence) {
+                        dirtyInSession = false
+                    }
+                }
+            }
             return
         }
         saved = preferences.current()
@@ -187,13 +209,17 @@ class AndroidAudioEffectsController @Inject constructor(
             virtualizerStrength = saved.virtualizerStrength
             activePresetId = saved.presetId
             // M9 (features review): ≤6-band devices collapse several canonical
-            // frequencies onto the same physical band — first canonical wins
-            // (don't overwrite an already-populated band), giving a deterministic
-            // result independent of map iteration order.
+            // frequencies onto the same physical band — first canonical wins,
+            // giving a deterministic result independent of map iteration
+            // order. The saved curve *overwrites* any in-memory desired
+            // levels (tracked per restore via `assigned`, not via the
+            // desired map): the previous null-only fill ignored an updated
+            // saved curve entirely on a same-process re-attach.
+            val assigned = mutableSetOf<Int>()
             EqualizerPreset.NORMAL.frequenciesHz.forEachIndexed { canonicalIndex, freqHz ->
                 val target = bands.minBy { abs(it.centerFrequencyMilliHz / 1000.0 - freqHz) }
                 val savedLevel = saved.bandGainsMillibel.getOrNull(canonicalIndex) ?: 0
-                if (desiredBandLevels[target.index] == null) {
+                if (assigned.add(target.index)) {
                     desiredBandLevels[target.index] = savedLevel
                 }
             }
@@ -212,32 +238,45 @@ class AndroidAudioEffectsController @Inject constructor(
         val presetId: String?,
         val bassStrength: Int,
         val virtualizerStrength: Int,
+        val editSequence: Long,
         val canonical: List<Int>,
     )
 
-    /** Persist a pre-snapshotted EQ state. Safe to call outside the lock. */
-    private suspend fun persistSnapshot(snapshot: Snapshot) {
-        runCatching {
-            preferences.save(
-                EqualizerSettings(
-                    enabled = snapshot.enabled,
-                    presetId = snapshot.presetId,
-                    bandGainsMillibel = snapshot.canonical,
-                    bassBoostStrength = snapshot.bassStrength,
-                    virtualizerStrength = snapshot.virtualizerStrength,
-                ),
-            )
-        }
-    }
+    /** Persist a pre-snapshotted EQ state; true only when the save succeeded. Safe to call outside the lock. */
+    private suspend fun persistSnapshot(snapshot: Snapshot): Boolean = runCatching {
+        preferences.save(
+            EqualizerSettings(
+                enabled = snapshot.enabled,
+                presetId = snapshot.presetId,
+                bandGainsMillibel = snapshot.canonical,
+                bassBoostStrength = snapshot.bassStrength,
+                virtualizerStrength = snapshot.virtualizerStrength,
+            ),
+        )
+    }.isSuccess
 
     override fun setEnabled(enabled: Boolean) {
         synchronized(lock) {
             this.enabled = enabled
             dirtyInSession = true
+            editSequence++
             runCatching {
                 equalizer?.enabled = enabled
                 bassBoost?.enabled = enabled
                 virtualizer?.enabled = enabled
+                if (enabled) {
+                    // Re-apply the stored strengths on enable: the
+                    // strength setters used to touch hardware only
+                    // while already enabled, so a strength set while
+                    // disabled (desired updated, HAL untouched) never
+                    // sounded until the next attach — the published
+                    // state claimed a strength the device was not
+                    // running. The setters now also apply
+                    // unconditionally, but re-applying here keeps the
+                    // enable transition correct on its own.
+                    bassBoost?.setStrength(bassStrength.coerceIn(0, 1000).toShort())
+                    virtualizer?.setStrength(virtualizerStrength.coerceIn(0, 1000).toShort())
+                }
             }
             publishStateLocked()
         }
@@ -246,6 +285,7 @@ class AndroidAudioEffectsController @Inject constructor(
     override fun setBandLevel(bandIndex: Int, levelMillibel: Int) {
         synchronized(lock) {
             dirtyInSession = true
+            editSequence++
             val range = equalizer?.bandLevelRange
             val coerced = levelMillibel.coerceIn(range?.get(0)?.toInt() ?: -1500, range?.get(1)?.toInt() ?: 1500)
             desiredBandLevels[bandIndex] = coerced
@@ -266,8 +306,13 @@ class AndroidAudioEffectsController @Inject constructor(
         synchronized(lock) {
             bassStrength = strength.coerceIn(0, 1000)
             dirtyInSession = true
+            editSequence++
+            // Apply unconditionally (not only while enabled): the
+            // effect's own enable flag gates audibility, while the
+            // parameter value is stored by the HAL — so the desired
+            // strength is what a later enable actually runs.
             runCatching {
-                bassBoost?.takeIf { enabled }?.setStrength(bassStrength.toShort())
+                bassBoost?.setStrength(bassStrength.toShort())
             }
             publishStateLocked()
         }
@@ -277,8 +322,9 @@ class AndroidAudioEffectsController @Inject constructor(
         synchronized(lock) {
             virtualizerStrength = strength.coerceIn(0, 1000)
             dirtyInSession = true
+            editSequence++
             runCatching {
-                virtualizer?.takeIf { enabled }?.setStrength(virtualizerStrength.toShort())
+                virtualizer?.setStrength(virtualizerStrength.toShort())
             }
             publishStateLocked()
         }
@@ -287,6 +333,7 @@ class AndroidAudioEffectsController @Inject constructor(
     override fun applyPreset(preset: EqualizerPreset) {
         synchronized(lock) {
             dirtyInSession = true
+            editSequence++
             val bands = _state.value?.bands.orEmpty()
             preset.gainsFor(bands).forEachIndexed { index, level ->
                 val range = equalizer?.bandLevelRange
@@ -302,6 +349,7 @@ class AndroidAudioEffectsController @Inject constructor(
     override fun reset() {
         synchronized(lock) {
             dirtyInSession = true
+            editSequence++
             val bands = _state.value?.bands.orEmpty()
             bands.forEach {
                 val range = equalizer?.bandLevelRange
@@ -311,9 +359,12 @@ class AndroidAudioEffectsController @Inject constructor(
             }
             activePresetId = EqualizerPreset.NORMAL.name
             bassStrength = 0
-            runCatching { bassBoost?.takeIf { enabled }?.setStrength(0) }
+            // Unconditional, as in the strength setters: a reset while
+            // disabled must not leave the old hardware strength to be
+            // resurrected by the next enable.
+            runCatching { bassBoost?.setStrength(0) }
             virtualizerStrength = 0
-            runCatching { virtualizer?.takeIf { enabled }?.setStrength(0) }
+            runCatching { virtualizer?.setStrength(0) }
             publishStateLocked()
         }
     }
@@ -323,8 +374,11 @@ class AndroidAudioEffectsController @Inject constructor(
         synchronized(lock) {
             generation++
             releaseEffectsLocked()
+            // Publish inside the lock: publishing after unlock let a
+            // concurrent attach's state be nulled afterwards, blanking
+            // the EQ screen until the next setter ran.
+            _state.value = null
         }
-        _state.value = null
     }
 
     /** Caller holds [lock]. */

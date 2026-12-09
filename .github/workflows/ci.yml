@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Keep feedback fast without losing signal: cancel superseded pull-request
+# runs, but let every push to main run to completion (queued, not cancelled).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Unit tests, debug build & androidTest compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Mirrors release-apks.yml: the repo ships no committed wrapper
+      # scripts/jar, so provision Gradle here and generate the wrapper on
+      # the fly from gradle/wrapper/gradle-wrapper.properties.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.1'
+          cache-read-only: false
+
+      - name: Generate Gradle wrapper
+        run: gradle wrapper --gradle-version 9.5.1 --no-daemon
+
+      # compileSdk is 37, so platforms;android-37.0 must be present on the
+      # runner (same step as the release workflow).
+      - name: Prepare Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" > /dev/null
+
+      # No secrets are wired into this job: with no keystore env vars set,
+      # app/build.gradle.kts falls back to debug signing, so the debug
+      # build is installable and fork pull requests work unprivileged.
+      #
+      # :core:data:assembleDebugAndroidTest only COMPILES the
+      # instrumentation test APK. Executing it (connectedAndroidTest)
+      # requires an Android emulator or device and is a follow-up (a
+      # nightly emulator job); the compile check alone catches the
+      # test-source bit-rot that previously surfaced only after a tag
+      # push. See tmp/review/audit-v111-devops.md (F1/F3).
+      - name: Build, run unit tests & compile androidTest
+        run: ./gradlew testDebugUnitTest assembleDebug :core:data:assembleDebugAndroidTest --stacktrace
+
+      # Room schemas: exportSchema=true and schemaDirectory are configured
+      # in :core:data (build.gradle.kts / VeloxDatabase.kt), so the compile
+      # above must have generated JSON under core/data/schemas/. Upload
+      # them under the stable name `room-schemas` for the maintainer to
+      # download and commit — they are the fixtures the Room migration
+      # tests load, and their absence left the 3->4 migration untestable.
+      # if-no-files-found is `error`, not `warn`: a missing directory here
+      # means the schema configuration broke, and a silent pass would
+      # restore the illusory safety net. `if: always()` keeps the upload
+      # working when a test failure turns the job red (schemas are
+      # generated at compile time, before test execution).
+      - name: Upload Room schemas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: room-schemas
+          path: core/data/schemas/
+          if-no-files-found: error
+
+      # Security gate G-4 evidence (tmp/review/audit-v111-security-gate.md):
+      # the merged manifest must be inspectable — INTERNET present exactly
+      # once, no usesCleartextTraffic="true", debuggable as expected,
+      # exported components matching the source-manifest review. The exact
+      # AGP 9 intermediates path is version-dependent (merged_manifest vs
+      # merged_manifests; processDebugManifest vs processDebugMainManifest)
+      # and cannot be confirmed without a build, so resolve it with find
+      # (both layouts match '*merged_manifest*'), echo the resolved path
+      # and its uses-permission lines into the log, and stage a copy at a
+      # stable path for upload. If nothing is found (e.g. the build failed
+      # before manifest merging), warn loudly and list what manifests do
+      # exist; the upload then warns rather than errors — unlike the Room
+      # schemas above, this path is an AGP layout detail, and a wrong
+      # guess must not turn every run red. The gate owner inspects the
+      # artefact (or re-runs) if it is missing.
+      - name: Stage debug merged manifest (G-4 evidence)
+        if: always()
+        run: |
+          mkdir -p merged-manifest-evidence
+          manifest="$(find app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*' | grep '/debug/' | sort | head -n 1 || true)"
+          if [ -n "${manifest}" ] && [ -f "${manifest}" ]; then
+            echo "Merged manifest: ${manifest}"
+            echo "--- uses-permission lines ---"
+            grep 'uses-permission' "${manifest}" || echo "(no uses-permission lines found)"
+            echo "--- end uses-permission lines ---"
+            cp "${manifest}" merged-manifest-evidence/AndroidManifest.xml
+          else
+            echo "::warning::Debug merged manifest not found under app/build/intermediates (AGP layout may differ; listing AndroidManifest.xml files that do exist)"
+            find app/build/intermediates -name AndroidManifest.xml | head -n 50 || true
+          fi
+
+      - name: Upload debug merged manifest (G-4)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merged-manifest-debug
+          path: merged-manifest-evidence/AndroidManifest.xml
+          if-no-files-found: warn

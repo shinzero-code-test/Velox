@@ -76,20 +76,45 @@ class HttpUrlProvider @Inject constructor() : MediaSourceProvider {
             response.close()
             throw java.io.IOException("Empty body for $url")
         }
-        // For range requests the server returns 206 with Content-Range
-        // "bytes start-end/total". Parse total for seeking UI; fall back
-        // to Content-Length + offset when header is absent.
+        // Audit B6 (v1.11.0): report the offset the stream ACTUALLY starts
+        // at. A server that honours `Range` replies 206 with a
+        // Content-Range ("bytes start-end/total") whose start is the true
+        // stream position. A server that ignores `Range` replies 200 with
+        // the full body — the stream then starts at byte 0, and we must
+        // say so honestly (offset = 0) so the caller's skip-loop in
+        // PluginStreamDataSource catches up to DataSpec.position instead
+        // of feeding byte 0 to an extractor positioned mid-file.
+        // `totalSize` always stays the FULL resource size.
+        val requestedOffset = offset ?: 0L
+        val contentRangeStart: Long? = response.header("Content-Range")?.let { cr ->
+            // e.g. "bytes 1024-2047/5000" → 1024
+            cr.substringAfter("bytes ", missingDelimiterValue = "")
+                .substringBefore('-')
+                .trim()
+                .toLongOrNull()
+        }
+        val actualOffset: Long = when {
+            requestedOffset <= 0L -> 0L
+            response.code == 206 -> contentRangeStart ?: requestedOffset
+            else -> 0L
+        }
         val totalSize: Long? = response.header("Content-Range")?.let { cr ->
-            // e.g. "bytes 1024-2047/5000" → 5000
+            // e.g. "bytes 1024-2047/5000" → 5000 ("*" → null, falls through below)
             cr.substringAfterLast('/').toLongOrNull()
         } ?: body.contentLength().takeIf { it != -1L }?.let { len ->
-            if (offset != null) len + offset else len
+            // Content-Length is the length of THIS response body: for a
+            // range-honoured 206 it is the remaining length (add the true
+            // start back); for a 200 it is already the full resource size.
+            if (actualOffset > 0L) len + actualOffset else len
         }
-        val stream = body.byteStream()
+        val stream = runCatching { body.byteStream() }.getOrElse { error ->
+            response.close()
+            throw error
+        }
         return StreamingMediaStream(
             stream = stream,
             response = response,
-            offset = offset ?: 0L,
+            offset = actualOffset,
             totalSize = totalSize,
         )
     }

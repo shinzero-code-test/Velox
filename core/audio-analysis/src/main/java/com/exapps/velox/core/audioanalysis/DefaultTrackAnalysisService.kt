@@ -1,5 +1,6 @@
 package com.exapps.velox.core.audioanalysis
 
+import android.util.Log
 import com.exapps.velox.core.common.di.ApplicationScope
 import com.exapps.velox.core.data.local.dao.TrackAnalysisDao
 import com.exapps.velox.core.data.local.entity.TrackChapterEntity
@@ -8,9 +9,10 @@ import com.exapps.velox.core.domain.audio.Chapter
 import com.exapps.velox.core.domain.audio.IntroOutro
 import com.exapps.velox.core.domain.audio.IntroOutroKind
 import com.exapps.velox.core.domain.audio.TrackAnalysisService
-import com.exapps.velox.core.domain.audio.TrackAnalyzer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -22,14 +24,52 @@ import javax.inject.Singleton
  * on the application scope (so the work outlives any one
  * Activity or ViewModel); the rest of the app subscribes to
  * the per-track intro/chapter flows.
+ *
+ * Scheduling is guarded so a track is not re-decoded on every
+ * play, with the existence check scoped per path (checked
+ * before any decoding): first-listen analysis no-ops only
+ * when intro/outro rows already exist, chapter-only analysis
+ * only when chapter rows exist. Scoping matters for the
+ * settings-toggle sequence — chapters analysed while smart
+ * silence was off must not block silence analysis once the
+ * user enables it (and vice versa). Synthetic
+ * network ids (`<= 0`) are refused outright — they have no
+ * `media_items` row to satisfy the analysis tables' foreign
+ * key, and decoding their http(s) URI would download the
+ * whole stream to no purpose. Failures are logged and
+ * swallowed (cancellation propagates): the application scope
+ * is a supervisor, and a failed decode must never surface as
+ * an uncaught exception in the player process. A track whose
+ * analysis legitimately finds nothing persists no rows and
+ * therefore re-runs on its next play — avoiding that needs a
+ * persisted "analysed, found nothing" marker, which is a
+ * schema change outside this module.
  */
 @Singleton
 class DefaultTrackAnalysisService @Inject constructor(
-    private val analyzer: TrackAnalyzer,
+    private val analyzer: DefaultTrackAnalyzer,
     private val decoder: AndroidPcmDecoder,
     private val dao: TrackAnalysisDao,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : TrackAnalysisService {
+
+    private val inFlightLock = Any()
+
+    /** Which scheduling path an in-flight analysis belongs to; dedup is enforced per (track, path). */
+    private enum class AnalysisPath { FIRST_LISTEN, CHAPTER_ONLY }
+
+    private val inFlight = mutableSetOf<Pair<Long, AnalysisPath>>()
+
+    /**
+     * In-memory tombstone set by [clearAllAutoChapters]: while set,
+     * chapter rows are neither scheduled nor persisted again in
+     * this process, so bulk-deleting auto chapters is not silently
+     * undone by the next play of each track. A persistent
+     * tombstone needs a schema change (see class KDoc); process
+     * death clears this flag.
+     */
+    @Volatile
+    private var autoChaptersSuppressed = false
 
     override fun observeIntros(mediaItemId: Long): Flow<List<IntroOutro>> =
         dao.observeIntros(mediaItemId).map { rows ->
@@ -56,55 +96,103 @@ class DefaultTrackAnalysisService @Inject constructor(
         }
 
     override fun scheduleFirstListenAnalysis(mediaItemId: Long, mediaUri: String) {
+        if (mediaItemId <= 0L) return
+        if (!tryMarkInFlight(mediaItemId, AnalysisPath.FIRST_LISTEN)) return
         appScope.launch {
-            val decoded = decoder.decode(mediaUri) ?: return@launch
-            val result = analyzer.analyze(
-                mediaItemId = mediaItemId,
-                pcm = decoded.toBytes(),
-                sampleRate = decoded.sampleRate,
-                trackDurationMs = decoded.durationMs,
-            )
-            persistResults(mediaItemId, result)
+            try {
+                // Per-path dedup: chapter rows from an earlier
+                // chapters-only run must not block silence analysis
+                // (the toggle sequence in the class KDoc).
+                if (hasIntroOutroRows(mediaItemId)) return@launch
+                val decoded = decoder.decode(mediaUri) ?: return@launch
+                val result = analyzer.analyzeSamples(
+                    mediaItemId = mediaItemId,
+                    pcm = decoded.pcm,
+                    sampleRate = decoded.sampleRate,
+                    trackDurationMs = decoded.durationMs,
+                )
+                persistResults(mediaItemId, result)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "First-listen analysis failed for track $mediaItemId", e)
+            } finally {
+                clearInFlight(mediaItemId, AnalysisPath.FIRST_LISTEN)
+            }
         }
     }
 
     override fun scheduleChapterOnlyAnalysis(mediaItemId: Long, mediaUri: String) {
+        if (mediaItemId <= 0L) return
+        if (autoChaptersSuppressed) return
+        if (!tryMarkInFlight(mediaItemId, AnalysisPath.CHAPTER_ONLY)) return
         appScope.launch {
-            val decoded = decoder.decode(mediaUri) ?: return@launch
-            val pcm = decoded.toBytes()
-            // Build a result with only chapters; intros are empty.
-            // Reuse the same detector pair so any future change to
-            // the silence / chapter logic applies here too.
-            val chapters = run {
-                // Inline the chapter call rather than going
-                // through the analyzer facade (which always runs
-                // both detectors). The detector is package-private
-                // to :core:audio-analysis, so we route through
-                // the facade.
-                val pcm2 = pcm
-                analyzer.analyze(
+            try {
+                // Per-path dedup, mirroring first-listen: an intro
+                // row must not block chapter generation.
+                if (hasChapterRows(mediaItemId)) return@launch
+                val decoded = decoder.decode(mediaUri) ?: return@launch
+                // Chapters only: run the chapter detector alone
+                // instead of the full analyze pair (whose silence
+                // result this path used to compute and discard).
+                val chapters = analyzer.analyzeChapters(
                     mediaItemId = mediaItemId,
-                    pcm = pcm2,
+                    pcm = decoded.pcm,
                     sampleRate = decoded.sampleRate,
                     trackDurationMs = decoded.durationMs,
-                ).chapters
-            }
-            if (chapters.isNotEmpty()) {
-                dao.upsertChapters(
-                    chapters.map { chapter ->
-                        TrackChapterEntity(
-                            mediaItemId = chapter.mediaItemId,
-                            index = chapter.index,
-                            positionMs = chapter.positionMs,
-                            autoGenerated = chapter.autoGenerated,
-                        )
-                    },
                 )
+                // Clear-then-insert so a re-run that finds fewer
+                // chapters cannot leave stale higher-index rows.
+                // (A clear landing during the decode above also
+                // wins: nothing is persisted while suppressed.)
+                dao.clearChapters(mediaItemId)
+                if (!autoChaptersSuppressed && chapters.isNotEmpty()) {
+                    dao.upsertChapters(
+                        chapters.map { chapter ->
+                            TrackChapterEntity(
+                                mediaItemId = chapter.mediaItemId,
+                                index = chapter.index,
+                                positionMs = chapter.positionMs,
+                                autoGenerated = chapter.autoGenerated,
+                            )
+                        },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Chapter analysis failed for track $mediaItemId", e)
+            } finally {
+                clearInFlight(mediaItemId, AnalysisPath.CHAPTER_ONLY)
             }
         }
     }
 
+    /** True when a previous full analysis already persisted an intro/outro row for this track. */
+    private suspend fun hasIntroOutroRows(mediaItemId: Long): Boolean =
+        dao.observeIntros(mediaItemId).first().isNotEmpty()
+
+    /** True when auto chapters already exist for this track. */
+    private suspend fun hasChapterRows(mediaItemId: Long): Boolean =
+        dao.observeChapters(mediaItemId).first().isNotEmpty()
+
+    private fun tryMarkInFlight(mediaItemId: Long, path: AnalysisPath): Boolean =
+        synchronized(inFlightLock) { inFlight.add(mediaItemId to path) }
+
+    private fun clearInFlight(mediaItemId: Long, path: AnalysisPath) {
+        synchronized(inFlightLock) { inFlight.remove(mediaItemId to path) }
+    }
+
     private suspend fun persistResults(mediaItemId: Long, result: com.exapps.velox.core.domain.audio.TrackAnalysisResult) {
+        // Clear-then-insert per track: upsert-only left stale rows
+        // behind whenever a re-run found fewer chapters, or no
+        // intro at all (the old intro row — and its auto-skip —
+        // lived forever). This is not atomic across the four DAO
+        // calls; a process death mid-persist leaves the track
+        // with no rows, which the next play simply re-analyses.
+        // Atomicity needs a @Transaction DAO method in :core:data.
+        dao.clearIntros(mediaItemId)
+        dao.clearChapters(mediaItemId)
         if (result.intros.isNotEmpty()) {
             dao.upsertIntros(
                 result.intros.map { row ->
@@ -117,7 +205,7 @@ class DefaultTrackAnalysisService @Inject constructor(
                 },
             )
         }
-        if (result.chapters.isNotEmpty()) {
+        if (!autoChaptersSuppressed && result.chapters.isNotEmpty()) {
             dao.upsertChapters(
                 result.chapters.map { chapter ->
                     TrackChapterEntity(
@@ -141,7 +229,11 @@ class DefaultTrackAnalysisService @Inject constructor(
         )
     }
 
-    override suspend fun clearAllAutoChapters(): Int = dao.clearAllAutoChapters()
+    override suspend fun clearAllAutoChapters(): Int {
+        val removed = dao.clearAllAutoChapters()
+        autoChaptersSuppressed = true
+        return removed
+    }
 
     private fun kindToInt(kind: IntroOutroKind): Int = when (kind) {
         IntroOutroKind.INTRO -> 0
@@ -151,5 +243,9 @@ class DefaultTrackAnalysisService @Inject constructor(
     private fun kindFromInt(value: Int): IntroOutroKind = when (value) {
         0 -> IntroOutroKind.INTRO
         else -> IntroOutroKind.OUTRO
+    }
+
+    private companion object {
+        const val TAG = "VeloxAnalysis"
     }
 }

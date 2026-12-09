@@ -1,7 +1,0 @@
-package com.exapps.velox
-
-import android.app.Application
-import dagger.hilt.android.HiltAndroidApp
-
-@HiltAndroidApp
-class VeloxApplication : Application()

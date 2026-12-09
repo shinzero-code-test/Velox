@@ -60,15 +60,8 @@ class SmbMediaSourceProvider @Inject constructor(
         // BYTES_PER_MS heuristic. ExoPlayer will re-open with a larger
         // offset for forward seeks; the skip loop is bounded by offset.
         val raw = client.openStream(server, url, positionMs = 0L)
-        if (offset != null && offset > 0) {
-            var remaining = offset
-            while (remaining > 0) {
-                val skipped = raw.skip(remaining)
-                if (skipped <= 0) throw java.io.IOException("Cannot honours offset $offset (stuck at ${offset - remaining})")
-                remaining -= skipped
-            }
-        }
-        wrapStream(raw, offset)
+        val effectiveOffset = skipFully(raw, offset)
+        wrapStream(raw, effectiveOffset)
     }
 }
 
@@ -78,12 +71,16 @@ class FtpMediaSourceProvider @Inject constructor(
     private val repository: NetworkLibraryRepository,
 ) : MediaSourceProvider {
     override val id: String = "velox-ftp"
+    // Security C-3: FTPS is no longer advertised. The underlying client
+    // is plain FTP (no TLS), so claiming "ftps" would offer credentials
+    // in cleartext under a false sense of security. `ftps://` URLs now
+    // fall through to an error instead of silently downgrading.
     override val displayName: LocalizedPluginName = LocalizedPluginName(
-        defaultName = "FTP / FTPS",
-        ar = "FTP / FTPS",
-        en = "FTP / FTPS",
+        defaultName = "FTP",
+        ar = "FTP",
+        en = "FTP",
     )
-    override val supportedProtocols: List<String> = listOf("ftp", "ftps")
+    override val supportedProtocols: List<String> = listOf("ftp")
     override suspend fun listDirectory(url: String): List<MediaEntry> = withContext(Dispatchers.IO) {
         val server = repository.findServerCached(url)
             ?: error("No saved network server matches $url")
@@ -93,15 +90,8 @@ class FtpMediaSourceProvider @Inject constructor(
         val server = repository.findServerCached(url)
             ?: error("No saved network server matches $url")
         val raw = client.openStream(server, url, positionMs = 0L)
-        if (offset != null && offset > 0) {
-            var remaining = offset
-            while (remaining > 0) {
-                val skipped = raw.skip(remaining)
-                if (skipped <= 0) throw java.io.IOException("Cannot honours offset $offset (stuck at ${offset - remaining})")
-                remaining -= skipped
-            }
-        }
-        wrapStream(raw, offset)
+        val effectiveOffset = skipFully(raw, offset)
+        wrapStream(raw, effectiveOffset)
     }
 }
 
@@ -126,15 +116,8 @@ class WebDavMediaSourceProvider @Inject constructor(
         val server = repository.findServerCached(url)
             ?: error("No saved network server matches $url")
         val raw = client.openStream(server, url, positionMs = 0L)
-        if (offset != null && offset > 0) {
-            var remaining = offset
-            while (remaining > 0) {
-                val skipped = raw.skip(remaining)
-                if (skipped <= 0) throw java.io.IOException("Cannot honours offset $offset (stuck at ${offset - remaining})")
-                remaining -= skipped
-            }
-        }
-        wrapStream(raw, offset)
+        val effectiveOffset = skipFully(raw, offset)
+        wrapStream(raw, effectiveOffset)
     }
 }
 
@@ -159,6 +142,31 @@ abstract class BuiltInNetworkProvidersModule {
 // --- private helpers ---------------------------------------------------------
 
 /**
+ * Skips exactly [offset] bytes (0 when [offset] is null/non-positive)
+ * and returns the position the stream now sits at. Throws (closing the
+ * stream first) when the skip is stuck or short, mirroring the legacy
+ * loop in `VeloxDataSourceFactory` — so on success the returned value
+ * is the honest post-skip `MediaStream.offset`.
+ */
+private fun skipFully(stream: java.io.InputStream, offset: Long?): Long {
+    if (offset == null || offset <= 0L) return 0L
+    var remaining = offset
+    try {
+        while (remaining > 0) {
+            val skipped = stream.skip(remaining)
+            if (skipped <= 0) throw java.io.IOException(
+                "Cannot honour offset $offset (stuck at ${offset - remaining})"
+            )
+            remaining -= skipped
+        }
+    } catch (error: java.io.IOException) {
+        runCatching { stream.close() }
+        throw error
+    }
+    return offset
+}
+
+/**
  * Wrap the [NetworkClient]'s blocking [java.io.InputStream] in a
  * [MediaStream]. The client stream's `close()` releases the
  * underlying protocol handle; we forward that to the
@@ -168,9 +176,11 @@ abstract class BuiltInNetworkProvidersModule {
  */
 private fun wrapStream(
     raw: java.io.InputStream,
-    offset: Long?,
+    offset: Long,
 ): MediaStream = object : MediaStream {
-    override val offset: Long = offset ?: 0L
+    // Honest post-skip position: [skipFully] only returns normally once
+    // the requested offset has been consumed (or offset was 0/null).
+    override val offset: Long = offset
     override val totalSize: Long? = null
     override fun read(): java.io.InputStream = raw
     override fun close(): Unit {

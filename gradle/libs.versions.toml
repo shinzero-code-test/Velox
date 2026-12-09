@@ -1,8 +1,11 @@
 [versions]
 # Build tooling — verified against Google Maven / Maven Central listings on
 # 2026-08-23 (curl of each artifact's maven-metadata.xml; no local build was run).
-# NOTE: compileSdk is 36 because platforms;android-37 is not published yet —
-# build-tools;37.0.0 exists but the platform jar does not.
+# NOTE: compileSdk is 37 (all Android modules) and is load-bearing — AGP 9.3
+# supports a maximum API level of 37. CI installs platforms;android-37.0 on
+# the runner (see the "Prepare Android SDK" step in .github/workflows/);
+# do not downgrade compileSdk to 36 on the assumption the platform is
+# unpublished. targetSdk remains 36 (app module only).
 agp = "9.3.1"
 kotlin = "2.3.21"
 # KSP no longer prefixes versions with the Kotlin version (KSP2 scheme: standalone

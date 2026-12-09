@@ -29,8 +29,10 @@ import com.exapps.velox.core.ui.theme.VeloxColors
 import com.exapps.velox.core.ui.theme.VeloxTheme
 import com.exapps.velox.navigation.VeloxNavHost
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -117,10 +119,14 @@ class MainActivity : ComponentActivity() {
         if (intent?.action != Intent.ACTION_VIEW) return
         val data = intent.data ?: return
         lifecycleScope.launch {
-            val title = resolveDisplayName(data) ?: data.lastPathSegment ?: "Unknown"
+            // H-4: both lookups below are ContentResolver IPC that can
+            // block; keep them off Main (lifecycleScope is Main here).
+            // Playback itself stays on Main as the controller requires.
+            val title = withContext(Dispatchers.IO) { resolveDisplayName(data) }
+                ?: data.lastPathSegment ?: "Unknown"
             // M5 (app-shell review): many pickers send null/octet-stream — fall back
             // to an extension-based sniff before defaulting to audio.
-            val mime = intent.type ?: dataMimeType(data)
+            val mime = intent.type ?: withContext(Dispatchers.IO) { dataMimeType(data) }
             val resolvedMime = if (mime.startsWith("audio") || mime.startsWith("video")) {
                 mime
             } else {

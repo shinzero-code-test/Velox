@@ -1,9 +1,8 @@
 package com.exapps.velox.core.data.local.dao
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import com.exapps.velox.core.data.local.entity.GenreProjection
 import com.exapps.velox.core.data.local.entity.MediaItemEntity
 import com.exapps.velox.core.data.local.entity.UserMetadataProjection
@@ -108,20 +107,43 @@ interface MediaItemDao {
     @Query("SELECT COUNT(*) FROM media_items WHERE folderPath = :path")
     suspend fun countInFolder(path: String): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    /**
+     * B04 (audit v1.11): `@Upsert`, not `@Insert(REPLACE)`. SQLite's REPLACE
+     * conflict algorithm deletes the pre-existing parent row before inserting
+     * (sqlite.org/lang_conflict.html); `media_items` is the parent of
+     * `track_intro_outro`/`track_chapters`, whose foreign keys are declared
+     * `ON DELETE CASCADE`, so a REPLACE rescan would wipe every track's
+     * analysis rows whenever the connection has `PRAGMA foreign_keys = ON`.
+     * `@Upsert` (INSERT … ON CONFLICT(id) DO UPDATE) updates the existing row
+     * in place and never deletes it, so child rows survive a rescan no matter
+     * how the connection is configured. Albums/artists keep REPLACE: nothing
+     * declares a foreign key to them, so no cascade can fire there.
+     * Web-verified against the Room 2.8.4 sources (Google Maven):
+     * `RoomConnectionManager.configureDatabase` sets journal mode, synchronous
+     * and busy timeout only — it never enables `PRAGMA foreign_keys` — and
+     * SQLite disables foreign-key enforcement by default per connection
+     * (sqlite.org/foreignkeys.html §2). `@Upsert` keeps the rescan correct
+     * under either regime and needs no schema change.
+     */
+    @Upsert
     suspend fun upsertAll(items: List<MediaItemEntity>)
 
-    /** Removes library rows for files the scanner no longer finds (deleted/moved).
-     * C2 (data-layer review): callers must skip this when [currentIds] is empty —
-     * `NOT IN ()` is invalid SQL. Skipping (rather than deleting everything) is
-     * deliberate: a scan that returns zero rows is more likely a transient
-     * MediaStore failure than a genuinely emptied device. */
-    @Query("DELETE FROM media_items WHERE id NOT IN (:currentIds)")
-    suspend fun deleteMissing(currentIds: List<Long>)
+    /** B05 (audit v1.11): every id currently in the table. The rescan computes
+     * the stale set (existing minus scanned) from this in Kotlin and deletes
+     * it chunked — a `NOT IN (:ids)` list cannot be chunked safely (each chunk
+     * would delete everything outside that chunk) and unbounded `IN` lists
+     * can exceed SQLite's host-parameter limit on large libraries. */
+    @Query("SELECT id FROM media_items")
+    suspend fun getAllIds(): List<Long>
+
+    /** Deletes the given rows. Callers must chunk to ≤900 ids (the
+     * BackupManager precedent) to stay under SQLite's bind-variable cap. */
+    @Query("DELETE FROM media_items WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
 
     // --- rescan user-data preservation -------------------------------------------------
-    // upsertAll uses OnConflictStrategy.REPLACE, which rewrites the whole row from the
-    // freshly scanned entity and would silently wipe everything the user owns —
+    // upsertAll rewrites the whole row from the freshly scanned entity (which carries
+    // default favourite/play statistics) and would silently wipe everything the user owns —
     // favourites, play statistics, AND tag-editor edits — on every rescan (one runs at
     // every app launch). H1 (data-layer review): snapshot EVERY row, not just rows
     // with fav/play data — a track whose only user data is a tag-editor edit was

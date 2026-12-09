@@ -130,8 +130,19 @@ class ThemePreferences @Inject constructor(
         check(parsed.schemaVersion == SCHEMA_VERSION) {
             "Unsupported theme schema version: ${parsed.schemaVersion} (this build supports $SCHEMA_VERSION)"
         }
+        // T-1 (audit v1.11, security): parsed.id is attacker-controlled JSON
+        // content and becomes a filename — validate it before any file use,
+        // then belt-and-braces check the canonical path stays inside dir.
+        // An invalid id throws, which the caller's import error path surfaces
+        // as a failed import (no file is written).
+        require(THEME_ID_PATTERN.matches(parsed.id)) {
+            "Invalid theme id: only letters, digits, hyphens and underscores are allowed"
+        }
         val dir = java.io.File(context.filesDir, "themes").apply { mkdirs() }
         val out = java.io.File(dir, "${parsed.id}.json")
+        require(out.canonicalPath.startsWith(dir.canonicalPath + java.io.File.separator)) {
+            "Invalid theme id: resolved path escapes the themes directory"
+        }
         out.writeText(text)
         return out.length()
     }
@@ -139,5 +150,10 @@ class ThemePreferences @Inject constructor(
     private companion object {
         val ACTIVE_THEME_KEY = stringPreferencesKey("active_theme_id")
         const val DEFAULT_THEME_ID = "velox-dark-glass"
+
+        /** T-1: imported theme ids double as filenames (`{id}.json`), so they
+         * may only contain path-safe characters — this rejects `../`, `/`,
+         * absolute paths and empty ids outright. */
+        val THEME_ID_PATTERN = Regex("^[A-Za-z0-9_-]+$")
     }
 }

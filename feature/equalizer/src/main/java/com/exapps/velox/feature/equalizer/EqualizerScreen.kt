@@ -48,6 +48,7 @@ import com.exapps.velox.core.ui.theme.VeloxSpacing
 import com.exapps.velox.core.ui.theme.VeloxTheme
 import com.exapps.velox.core.ui.theme.accentColor
 import com.exapps.velox.core.ui.theme.glassSurfaceColor
+import kotlin.math.roundToInt
 
 /**
  * SCREEN_EQUALIZER.md — preset chips, the band field (kept LTR per §9's technical
@@ -145,6 +146,8 @@ fun EqualizerScreen(
 
         // Band field (§3) — LTR: low → high frequencies stay in the technical order (§9).
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            val bandIncreaseLabel = stringResource(R.string.equalizer_band_increase)
+            val bandDecreaseLabel = stringResource(R.string.equalizer_band_decrease)
             val bands = state?.bands.orEmpty()
             Row(
                 horizontalArrangement = Arrangement.spacedBy(VeloxSpacing.xxs),
@@ -181,6 +184,16 @@ fun EqualizerScreen(
                                 onLevelChange = { viewModel.onBandLevelChange(band.index, it) },
                                 onDragFinished = viewModel::onBandLevelChangeFinished,
                                 modifier = Modifier.weight(1f),
+                                // M-9: band identity + level for assistive
+                                // technology; the visible frequency label
+                                // below stays visual-only.
+                                contentDescription = stringResource(
+                                    R.string.equalizer_band_description,
+                                    formatBandFrequency(band.centerFrequencyMilliHz),
+                                    (band.levelMillibel / 100f).roundToInt(),
+                                ),
+                                increaseLabel = bandIncreaseLabel,
+                                decreaseLabel = bandDecreaseLabel,
                             )
                             Text(
                                 text = formatBandFrequency(band.centerFrequencyMilliHz),
@@ -261,7 +274,11 @@ private fun EffectSliderRow(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(label, style = VeloxTheme.typography.titleMedium, color = VeloxColors.OnSurface)
-            Text("${(value * 100).toInt()}%", style = VeloxTheme.typography.labelMedium, color = VeloxColors.OnSurfaceVariant)
+            // M-10: value is already on the 0..100 slider scale
+            // (engine strength 0..1000 is divided by 10 at the call
+            // site), so it must not be scaled again — the old
+            // (value * 100) rendered strength 500 as "5000%".
+            Text("${value.toInt()}%", style = VeloxTheme.typography.labelMedium, color = VeloxColors.OnSurfaceVariant)
         }
         Slider(
             value = value.coerceIn(0f, 100f),

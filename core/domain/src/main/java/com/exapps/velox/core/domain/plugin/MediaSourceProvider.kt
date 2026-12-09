@@ -41,7 +41,10 @@ interface MediaSourceProvider {
      * [com.exapps.velox.player.engine.VeloxDataSourceFactory] router
      * to pick the right provider for a given URI.
      *
-     * Examples: `["smb", "smbs"]` for SMB, `["ftp", "ftps"]` for FTP.
+     * Examples: `["smb"]` for SMB, `["ftp"]` for FTP. Schemes must only
+     * be advertised when the provider actually speaks them securely —
+     * e.g. `ftps` is not claimed by the built-in FTP provider because
+     * it speaks plaintext FTP only (audit C-3).
      */
     val supportedProtocols: List<String>
 
@@ -52,9 +55,12 @@ interface MediaSourceProvider {
     suspend fun listDirectory(url: String): List<MediaEntry>
 
     /**
-     * Open a stream for [url], optionally at [offset] bytes.
-     * Returns a [MediaStream] that the host can hand to ExoPlayer's
-     * DataSource pipeline.
+     * Open a stream for [url], optionally at [offset] bytes (null means
+     * "from the start"). A provider may honour the offset natively
+     * (HTTP range request), skip internally, or ignore it and return a
+     * stream from byte 0 — the returned [MediaStream.offset] must
+     * honestly report which of those happened, because the host's
+     * DataSource only skips the remaining gap.
      */
     suspend fun openStream(url: String, offset: Long? = null): MediaStream
 }
@@ -103,13 +109,23 @@ data class MediaEntry(
 /**
  * A seekable input stream. ExoPlayer's `DataSpec` accepts an
  * `InputStream`; the plugin can wrap a `FileInputStream`,
- * `SmbFileInputStream`, an HTTP range response, etc. The
- * [offset] carried over from `openStream(url, offset)` is exposed
- * here so the host's `RoutingDataSource` can short-circuit an
- * `open()` that lands on a partial read.
+ * `SmbFileInputStream`, an HTTP range response, etc.
+ *
+ * Offset contract (audit B6, v1.11.0): [offset] and [totalSize] must
+ * be *honest*. [offset] is the byte position in the full resource at
+ * which [read]'s first byte sits — the requested offset when a range
+ * was honoured or an internal skip succeeded, 0 when the provider
+ * ignored the requested offset and the stream starts at the
+ * beginning. The host's `RoutingDataSource` relies on this to skip
+ * exactly `DataSpec.position - offset` bytes. [totalSize] is the
+ * full resource size regardless of [offset] (null when unknown).
  */
 interface MediaStream : AutoCloseable {
+    /** Byte position in the full resource where [read] starts. Honest
+     *  post-skip/range position — never merely the requested offset. */
     val offset: Long
+
+    /** Full resource size in bytes, or null when unknown. */
     val totalSize: Long?
     fun read(): java.io.InputStream
     override fun close()

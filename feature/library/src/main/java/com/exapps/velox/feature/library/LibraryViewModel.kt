@@ -21,9 +21,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -171,25 +173,63 @@ class LibraryViewModel @Inject constructor(
         repository.observeCollection(key)
 
     /**
+     * H-2 (library pane, lesser twin of the playlists fix): the
+     * two-pane detail stream hoisted out of composition. The pane
+     * previously built `tracksFor(key).stateIn(rememberCoroutineScope(),
+     * Eagerly)` per key inside `remember(key)`, so switching
+     * collections left every superseded eager Room collection
+     * running for the pane's lifetime. Here `flatMapLatest` cancels
+     * the previous key's collection on selection change, and the
+     * single `stateIn(viewModelScope, WhileSubscribed)` is owned by
+     * the ViewModel. `onStart { emit(Loading) }` preserves the old
+     * per-key semantics: a fresh selection shows Loading rather
+     * than briefly rendering the previous collection under the new
+     * title (the StateFlow would otherwise retain its last value
+     * until the new query emits).
+     */
+    private val _selectedCollectionKey = MutableStateFlow<CollectionKey?>(null)
+
+    fun onCollectionSelected(key: CollectionKey?) {
+        _selectedCollectionKey.value = key
+    }
+
+    val selectedCollectionTracks: StateFlow<ScreenState<List<MediaItem>>> =
+        _selectedCollectionKey.flatMapLatest { key ->
+            if (key == null) {
+                flowOf<ScreenState<List<MediaItem>>>(ScreenState.Loading)
+            } else {
+                tracksFor(key)
+                    .map<List<MediaItem>, ScreenState<List<MediaItem>>> { items ->
+                        if (items.isEmpty()) ScreenState.Empty else ScreenState.Content(items)
+                    }
+                    .onStart { emit(ScreenState.Loading) }
+            }
+        }
+            .catch { emit(ScreenState.Error(it.message)) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ScreenState.Loading)
+
+    /**
      * Same as the single-pane [onTrackClick], but resolves the
      * collection from the supplied [CollectionKey] instead of
-     * requiring the caller to pass the queue. The current
-     * implementation just falls through to [onTrackClick] with the
-     * snapshot of the flow that the VM is already collecting; if the
-     * flow hasn't emitted yet, it falls back to a single-track queue
-     * (a track can play itself; the next emit will update the queue
-     * for the *next* play, not the one in progress).
+     * requiring the caller to pass the queue.
+     *
+     * The previous implementation built a fresh
+     * `stateIn(..., Eagerly, Loading)` and read `.value`
+     * synchronously — still `Loading`, so the queue was always
+     * empty and every tap also leaked one eager collection in
+     * `viewModelScope`. A one-shot `first()` on the same
+     * repository flow the pane displays has neither problem and
+     * terminates on its own. An empty emission falls back to a
+     * single-track queue so playback never starts queue-less.
      */
     fun onCollectionTrackClick(key: CollectionKey, track: MediaItem) {
         viewModelScope.launch {
-            // Take the first emission of the collection's tracks; the
-            // play semantics (queue = whole collection) are the same
-            // as CollectionDetailViewModel.onTrackClick in the
-            // single-pane path.
-            val queue = tracksFor(key).map { ScreenState.Content(it) }
-                .stateIn(viewModelScope, SharingStarted.Eagerly, ScreenState.Loading)
-                .value
-                .let { (it as? ScreenState.Content)?.data.orEmpty() }
+            // Play semantics (queue = whole collection) match
+            // CollectionDetailViewModel.onTrackClick in the
+            // single-pane path. Preferring the pane's displayed
+            // snapshot is the caller's job; this is the fallback
+            // for any caller that only has the key.
+            val queue = tracksFor(key).first().ifEmpty { listOf(track) }
             playMedia(track, queue)
         }
     }

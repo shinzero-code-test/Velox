@@ -1,8 +1,10 @@
 package com.exapps.velox.player.service
 
 import android.content.ComponentName
+import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
+import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.Timeline
@@ -22,6 +24,7 @@ import com.exapps.velox.core.domain.player.PlayerTrack
 import com.exapps.velox.core.domain.player.RepeatMode
 import com.exapps.velox.core.domain.player.TrackType
 import com.exapps.velox.player.engine.Media3PlayerAccessor
+import com.exapps.velox.player.engine.subtitleMimeTypeFor
 import com.exapps.velox.player.engine.toMedia3MediaItem
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +39,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 import androidx.media3.common.MediaItem as Media3MediaItem
@@ -78,6 +85,27 @@ class MediaControllerPlayerController @Inject constructor(
      * observable result surfaces through [state]/[tracks] StateFlows either way.
      */
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /**
+     * Serialises every user command (see [launchSerial]). Commands used to
+     * each launch independently on [mainScope]: because [play] suspends on
+     * DataStore reads before touching the controller, a `pause()` tapped
+     * right after a new track could run *first* (nothing to pause) and the
+     * pending play then started playback after the user had paused. The
+     * mutex makes commands execute in issue order, each to completion.
+     * Listener-driven work (position polling, resume-position saves) stays
+     * outside the lock — polling is an unbounded loop and must never hold
+     * it. The only wait inside a command is [awaitController]'s bounded
+     * connect poll, so queued commands are delayed by at most that bound.
+     */
+    private val commandMutex = Mutex()
+
+    private fun launchSerial(block: suspend () -> Unit) {
+        mainScope.launch { commandMutex.withLock { block() } }
+    }
+
+    /** Bumped per reconnect so superseded connect attempts cannot assign a stale controller. Main-thread confined. */
+    private var reconnectGeneration = 0
 
     private val _state = MutableStateFlow(PlaybackState())
     override val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -138,8 +166,39 @@ class MediaControllerPlayerController @Inject constructor(
     private suspend fun reconnectController() {
         // M6: the controller died while the service restarts. Drop the
         // reference immediately and rebuild asynchronously.
+        val thisGeneration = ++reconnectGeneration
+        // Per the MediaController.Listener reference, onDisconnected is
+        // also called after release() and the host does NOT need to call
+        // release() on the disconnected controller — verified against
+        // developer.android.com. Detach our player listener and drop the
+        // reference instead. (A superseded *pending* connect below is a
+        // different case: that controller was never disconnected, so it
+        // is released when its future completes.)
+        controller?.let { dead -> runCatching { dead.removeListener(playerListener) } }
         controller = null
         trackSelectionRefs = emptyMap()
+        // Reset to idle so the UI cannot show "playing" over a dead
+        // session while the reconnect runs; shuffle/repeat/speed
+        // preferences survive, mirroring the STATE_IDLE reset below.
+        _state.update {
+            it.copy(
+                status = PlaybackStatus.IDLE,
+                isPlaying = false,
+                currentItem = null, queue = emptyList(), currentIndex = -1,
+                positionMs = 0, bufferedPositionMs = 0, durationMs = 0,
+            )
+        }
+        attemptReconnect(thisGeneration, attempt = 1)
+    }
+
+    /**
+     * One bounded connect attempt for [generation]; a failed attempt
+     * retries with linear back-off up to [MAX_RECONNECT_ATTEMPTS]
+     * instead of leaving every later command to burn the full
+     * [awaitController] timeout against a permanently null controller.
+     */
+    private fun attemptReconnect(generation: Int, attempt: Int) {
+        if (generation != reconnectGeneration) return
         val sessionToken = SessionToken(context, ComponentName(context, VeloxPlaybackService::class.java))
         val future = MediaController.Builder(context, sessionToken)
             // Pass the same listener so the new connection also wires up
@@ -150,12 +209,24 @@ class MediaControllerPlayerController @Inject constructor(
             .buildAsync()
         future.addListener(
             {
-                try {
-                    controller = future.get().also { it.addListener(playerListener) }
-                    syncStateFromController()
-                    publishTracks(controller?.currentTracks)
-                } catch (e: Exception) {
-                    android.util.Log.w("VeloxPlayer", "MediaController reconnect failed", e)
+                if (generation != reconnectGeneration) {
+                    // Superseded by a newer reconnect: never assign this
+                    // controller, and release it so it cannot leak.
+                    runCatching { future.get().release() }
+                } else {
+                    try {
+                        controller = future.get().also { it.addListener(playerListener) }
+                        syncStateFromController()
+                        publishTracks(controller?.currentTracks)
+                    } catch (e: Exception) {
+                        android.util.Log.w("VeloxPlayer", "MediaController reconnect failed (attempt $attempt)", e)
+                        if (attempt < MAX_RECONNECT_ATTEMPTS) {
+                            mainScope.launch {
+                                delay(RECONNECT_BACKOFF_MS * attempt)
+                                attemptReconnect(generation, attempt + 1)
+                            }
+                        }
+                    }
                 }
             },
             ContextCompat.getMainExecutor(context),
@@ -186,7 +257,10 @@ class MediaControllerPlayerController @Inject constructor(
                     // H1 (player-stack review): unhandled connect failure crashed the
                     // main thread; log and leave controller null so awaitController()
                     // can time out cleanly instead of crashing the process.
+                    // Retry through the bounded reconnect path so a failed
+                    // first connect does not strand every later command.
                     android.util.Log.w("VeloxPlayer", "MediaController connect failed", e)
+                    mainScope.launch { reconnectController() }
                 }
             },
             ContextCompat.getMainExecutor(context),
@@ -195,7 +269,7 @@ class MediaControllerPlayerController @Inject constructor(
 
     override fun play(queue: List<MediaItem>, startIndex: Int) {
         if (queue.isEmpty()) return
-        mainScope.launch {
+        launchSerial {
             queueById = queue.associateBy { it.id.toString() }
             val media3Items = queue.map(MediaItem::toMedia3MediaItem)
 
@@ -214,30 +288,37 @@ class MediaControllerPlayerController @Inject constructor(
 
             val startItem = queue.getOrNull(startIndex.coerceIn(queue.indices))
 
+            // One settings read for this play: scheduling, resume and
+            // intro-skip below all consume this snapshot. (Each helper
+            // used to re-read the flow, tripling the DataStore reads and
+            // letting a mid-play toggle flip half-apply.) Defaults match
+            // the previous per-helper fallbacks when the read fails.
+            val settings = runCatching {
+                userSettings.settings.first()
+            }.getOrNull()
+            val silenceEnabled = settings?.intelligentSilenceEnabled ?: true
+            val chaptersEnabled = settings?.autoChapterGenerationEnabled ?: false
+            val resumeEnabled = settings?.resumePlayback ?: true
+            val subtitleAutoLoadEnabled = settings?.autoLoadExternalSubtitles ?: true
+
             // Phase 3 / Wave 3 / Round 2 — smart intro skip. The
             // first time a track plays, kick off background analysis.
             // For *every* play, consult the saved intro row (if any)
-            // and seek past the silence run. The analysis service is
-            // a no-op for already-analysed tracks (the REPLACE-on-
-            // conflict upsert makes a re-run a refresh, not a
-            // duplicate). When the saved intro row is null, the
-            // service still scheduled analysis on the previous
-            // listen — the *next* play will see the row and skip.
+            // and seek past the silence run. The analysis service
+            // no-ops when analysis rows already exist for the track
+            // (see DefaultTrackAnalysisService). When the saved intro
+            // row is null, the service still scheduled analysis on the
+            // previous listen — the *next* play will see the row and
+            // skip.
             startItem?.let { item ->
                 if (item.mediaType == MediaType.AUDIO) {
                     // Phase 3 / Wave 3 / Round 3.5c — chapter
                     // generation has its own Settings toggle.
                     // Default OFF; users opt in via Settings →
                     // Playback → Auto chapter generation. The
-                    // toggle is read at call time (cached in the
-                    // first `userSettings.settings.first()`), so
-                    // toggling it during a session picks up on the
-                    // next play.
-                    val settings = runCatching {
-                        userSettings.settings.first()
-                    }.getOrNull()
-                    val silenceEnabled = settings?.intelligentSilenceEnabled ?: true
-                    val chaptersEnabled = settings?.autoChapterGenerationEnabled ?: false
+                    // toggle is read at call time (the snapshot
+                    // above), so toggling it during a session
+                    // picks up on the next play.
                     when {
                         silenceEnabled && chaptersEnabled -> {
                             // Both on: do the full analysis.
@@ -266,41 +347,165 @@ class MediaControllerPlayerController @Inject constructor(
                 }
             }
 
+            // Resume / intro-skip are decided *before* the items are set
+            // and folded into the initial position: seeking after play()
+            // raced the playhead (a slow read lost the skip once position
+            // passed 500 ms, and resume validity depended on a duration
+            // read immediately after prepare()).
+            val startPositionMs = decideStartPositionMs(
+                item = startItem,
+                resumeEnabled = resumeEnabled,
+                silenceEnabled = silenceEnabled,
+            )
+
+            // Sidecar subtitle auto-load (Settings → Subtitles toggle,
+            // persisted since Phase 1 but previously read by nothing).
+            // Resolved here on Dispatchers.IO for the start item only;
+            // attachment itself happens right after play() starts,
+            // via the same replaceMediaItem mechanism the manual SAF
+            // picker uses. Queue-wide attachment is out of scope: when
+            // playback auto-advances, later items play without a
+            // sidecar subtitle until the user picks one manually.
+            val sidecarSubtitle = if (subtitleAutoLoadEnabled) {
+                resolveSidecarSubtitle(startItem)
+            } else {
+                null
+            }
+
             awaitController()?.apply {
-                setMediaItems(media3Items, startIndex.coerceIn(media3Items.indices), 0L)
+                setMediaItems(media3Items, startIndex.coerceIn(media3Items.indices), startPositionMs)
                 prepare()
                 play()
-                applyResumePosition(startIndex, queue)
-                applyIntroSkip(startItem)
+                sidecarSubtitle?.let { subtitle ->
+                    attachExternalSubtitle(
+                        controller = this,
+                        uri = subtitle.uri,
+                        mimeType = subtitle.mimeType,
+                        label = subtitle.label,
+                    )
+                }
             }
         }
     }
 
+    /** A resolved sidecar subtitle file next to a local media file. */
+    private data class SidecarSubtitle(
+        val uri: String,
+        val mimeType: String,
+        val label: String,
+    )
+
     /**
-     * If [item] has a saved intro row, seek past it. The row's
-     * `endMs` is the position to resume from. We only do this
-     * when the saved resume position (from
-     * [applyResumePosition]) is 0 — a manual "Resume" the user
-     * picked last time should win over a newly-detected intro.
+     * Finds the first sidecar subtitle (`.srt`, `.vtt`, `.ttml`, `.ass`,
+     * `.ssa`, in that order) sitting next to [item]'s media file, or null
+     * when there is none. Local items only: `file://`, `content://` and
+     * bare paths are probed; every other scheme (http(s), smb/ftp/dav,
+     * plugin schemes) returns null without touching the filesystem, so
+     * network playback is never probed or altered. An unresolvable path
+     * or a missing file is a silent no-op — the manual picker remains
+     * the fallback. All IO runs on [Dispatchers.IO]; the caller is
+     * already inside the serialised play preparation, so the main
+     * thread only ever suspends here.
      */
-    private suspend fun applyIntroSkip(item: MediaItem?) {
-        if (item == null || item.mediaType != MediaType.AUDIO) return
-        // Honour the Settings → Playback → Smart silence skip toggle.
-        // Default ON; a fresh install with the toggle off never
-        // auto-skips, even if the analysis row is present.
-        val silenceEnabled = runCatching {
-            userSettings.settings.first().intelligentSilenceEnabled
-        }.getOrDefault(true)
-        if (!silenceEnabled) return
-        val intro = analysisService.getIntroOutro(item.id, IntroOutroKind.INTRO) ?: return
-        if (intro.endMs <= 0L) return
-        // Only skip if the controller is still on the freshly-played
-        // item (i.e. the user hasn't already seeked). We use the
-        // current position; if the user moved past t=0, we don't
-        // second-guess them.
-        val currentPos = controller?.currentPosition ?: 0L
-        if (currentPos > 500L) return
-        controller?.seekTo(intro.endMs)
+    private suspend fun resolveSidecarSubtitle(item: MediaItem?): SidecarSubtitle? {
+        if (item == null) return null
+        val parsed = runCatching { Uri.parse(item.uri) }.getOrNull() ?: return null
+        val scheme = parsed.scheme
+        if (scheme != null && scheme != "file" && scheme != "content") return null
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val mediaPath = when (scheme) {
+                    "content" -> queryMediaStoreDataPath(parsed)
+                        ?: item.folderPath?.let { folder ->
+                            item.fileName?.let { name -> File(folder, name).path }
+                        }
+                    else -> parsed.path
+                } ?: return@runCatching null
+                val mediaFile = File(mediaPath)
+                val parent = mediaFile.parentFile ?: return@runCatching null
+                val base = mediaFile.nameWithoutExtension
+                if (base.isEmpty()) return@runCatching null
+                for (extension in SIDECAR_SUBTITLE_EXTENSIONS) {
+                    val candidate = File(parent, "$base.$extension")
+                    if (candidate.isFile) {
+                        return@runCatching SidecarSubtitle(
+                            uri = Uri.fromFile(candidate).toString(),
+                            mimeType = subtitleMimeTypeFor(candidate.name),
+                            label = candidate.name,
+                        )
+                    }
+                }
+                null
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Resolves a MediaStore `content://.../media/<id>` URI to its `_data`
+     * file path (the same column the library scanner reads), or null when
+     * the URI is not a numeric audio/video media id or the row cannot be
+     * read. Callers always run this on IO (see [resolveSidecarSubtitle]).
+     */
+    private fun queryMediaStoreDataPath(uri: Uri): String? {
+        val id = uri.lastPathSegment?.toLongOrNull() ?: return null
+        val segments = uri.pathSegments
+        val mediaUri = when {
+            "video" in segments ->
+                ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+            "audio" in segments ->
+                ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+            else -> return null
+        }
+        context.contentResolver.query(
+            mediaUri,
+            arrayOf(MediaStore.MediaColumns.DATA),
+            null, null, null,
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            val column = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+            if (column < 0) return null
+            cursor.getString(column)
+        }
+    }
+
+    /**
+     * The position a fresh play of [item] should start at: the saved
+     * resume position when usable, else the end of a detected intro
+     * when smart-silence is on, else 0. A usable resume position wins
+     * over a newly-detected intro — a manual "Resume" the user picked
+     * last time should not be overridden by the analysis row.
+     *
+     * Resume validity uses the domain duration only: before
+     * `setMediaItems` the controller still describes the previous
+     * item, so its duration says nothing about this one. Items with
+     * an unknown domain duration (`durationMs == 0`, common for
+     * network streams) therefore never resume — the previous
+     * post-prepare read had the same hole, since the live duration is
+     * not valid until the item is READY.
+     */
+    private suspend fun decideStartPositionMs(
+        item: MediaItem?,
+        resumeEnabled: Boolean,
+        silenceEnabled: Boolean,
+    ): Long {
+        if (item == null) return 0L
+        if (resumeEnabled && item.durationMs > 0L) {
+            val saved = runCatching { positionStore.get(item.id) }.getOrNull()
+            val maxResume = item.durationMs - END_RESUME_GUARD_MS
+            if (saved != null && saved > START_RESUME_GUARD_MS && saved < maxResume) {
+                return saved
+            }
+        }
+        if (silenceEnabled && item.mediaType == MediaType.AUDIO) {
+            // Settings → Playback → Smart silence skip toggle; a
+            // fresh install with it off never auto-skips, even if
+            // the analysis row is present.
+            val intro = runCatching {
+                analysisService.getIntroOutro(item.id, IntroOutroKind.INTRO)
+            }.getOrNull()
+            if (intro != null && intro.endMs > 0L) return intro.endMs
+        }
+        return 0L
     }
 
     override fun playPause() {
@@ -308,27 +513,27 @@ class MediaControllerPlayerController @Inject constructor(
         // [awaitController] so a connect that's still in flight doesn't silently
         // drop the user's tap. The bounded wait (CONTROLLER_WAIT_TIMEOUT_MS)
         // prevents the coroutine from leaking if the service is dead.
-        mainScope.launch {
-            val c = awaitController() ?: return@launch
+        launchSerial {
+            val c = awaitController() ?: return@launchSerial
             if (c.isPlaying) c.pause() else c.play()
         }
     }
 
-    override fun pause() { mainScope.launch { awaitController()?.pause() } }
-    override fun resume() { mainScope.launch { awaitController()?.play() } }
-    override fun seekTo(positionMs: Long) { mainScope.launch { awaitController()?.seekTo(positionMs) } }
-    override fun skipNext() { mainScope.launch { awaitController()?.seekToNextMediaItem() } }
-    override fun skipPrevious() { mainScope.launch { awaitController()?.seekToPreviousMediaItem() } }
+    override fun pause() { launchSerial { awaitController()?.pause() } }
+    override fun resume() { launchSerial { awaitController()?.play() } }
+    override fun seekTo(positionMs: Long) { launchSerial { awaitController()?.seekTo(positionMs) } }
+    override fun skipNext() { launchSerial { awaitController()?.seekToNextMediaItem() } }
+    override fun skipPrevious() { launchSerial { awaitController()?.seekToPreviousMediaItem() } }
 
     override fun setShuffleEnabled(enabled: Boolean) {
         _state.update { it.copy(shuffleEnabled = enabled) }
-        mainScope.launch { awaitController()?.shuffleModeEnabled = enabled }
+        launchSerial { awaitController()?.shuffleModeEnabled = enabled }
     }
 
     override fun setRepeatMode(mode: RepeatMode) {
         _state.update { it.copy(repeatMode = mode) }
-        mainScope.launch {
-            val c = awaitController() ?: return@launch
+        launchSerial {
+            val c = awaitController() ?: return@launchSerial
             c.repeatMode = when (mode) {
                 RepeatMode.OFF -> Player.REPEAT_MODE_OFF
                 RepeatMode.ONE -> Player.REPEAT_MODE_ONE
@@ -339,7 +544,11 @@ class MediaControllerPlayerController @Inject constructor(
 
     override fun setPlaybackSpeed(speed: Float) {
         _state.update { it.copy(playbackSpeed = speed) }
-        mainScope.launch { controller?.setPlaybackSpeed(speed) }
+        // Through awaitController like every other command: reading
+        // `controller` directly dropped speed changes issued during the
+        // (re)connect window while the published state already claimed
+        // the new speed.
+        launchSerial { awaitController()?.setPlaybackSpeed(speed) }
     }
 
     /** Phase 2 A-B repeat — state-only bookkeeping; the poll enforces the wrap. */
@@ -352,9 +561,9 @@ class MediaControllerPlayerController @Inject constructor(
         }
     }
 
-    /** Phase 2 sleep-timer fade-out surface. */
+    /** Phase 2 sleep-timer fade-out surface. Serialised so fade steps and resets cannot overtake each other. */
     override fun setVolume(scale: Float) {
-        mainScope.launch { awaitController()?.volume = scale.coerceIn(0f, 1f) }
+        launchSerial { awaitController()?.volume = scale.coerceIn(0f, 1f) }
     }
 
     override fun setFavorite(mediaItemId: Long, favorite: Boolean) {
@@ -368,42 +577,44 @@ class MediaControllerPlayerController @Inject constructor(
     }
 
     override fun playQueueItem(index: Int) {
-        mainScope.launch {
-            val c = awaitController() ?: return@launch
-            if (index !in 0 until c.mediaItemCount) return@launch
+        launchSerial {
+            val c = awaitController() ?: return@launchSerial
+            if (index !in 0 until c.mediaItemCount) return@launchSerial
             c.seekTo(index, 0L)
             c.play()
         }
     }
 
     override fun addToQueue(item: MediaItem) {
-        mainScope.launch {
+        launchSerial {
             queueById = queueById + (item.id.toString() to item)
             awaitController()?.addMediaItem(item.toMedia3MediaItem())
         }
     }
 
     override fun playNext(item: MediaItem) {
-        mainScope.launch {
+        launchSerial {
             queueById = queueById + (item.id.toString() to item)
-            val c = awaitController() ?: return@launch
+            val c = awaitController() ?: return@launchSerial
             val insertAt = (c.currentMediaItemIndex + 1).coerceAtMost(c.mediaItemCount)
             c.addMediaItem(insertAt, item.toMedia3MediaItem())
         }
     }
 
-    override fun removeFromQueue(index: Int) { mainScope.launch { awaitController()?.removeMediaItem(index) } }
-    override fun moveQueueItem(fromIndex: Int, toIndex: Int) { mainScope.launch { awaitController()?.moveMediaItem(fromIndex, toIndex) } }
+    override fun removeFromQueue(index: Int) { launchSerial { awaitController()?.removeMediaItem(index) } }
+    override fun moveQueueItem(fromIndex: Int, toIndex: Int) { launchSerial { awaitController()?.moveMediaItem(fromIndex, toIndex) } }
     override fun clearQueue() {
-        mainScope.launch {
+        launchSerial {
             queueById = emptyMap()
             awaitController()?.clearMediaItems()
         }
     }
 
     override fun selectTrack(type: TrackType, trackId: String?) {
-        mainScope.launch {
-            val c = controller ?: return@launch
+        launchSerial {
+            // Through awaitController: a plain `controller` read dropped
+            // selections issued during the (re)connect window.
+            val c = awaitController() ?: return@launchSerial
             val media3Type = when (type) {
                 TrackType.AUDIO -> C.TRACK_TYPE_AUDIO
                 TrackType.TEXT -> C.TRACK_TYPE_TEXT
@@ -424,33 +635,50 @@ class MediaControllerPlayerController @Inject constructor(
     }
 
     override fun addExternalSubtitle(uri: String, mimeType: String, label: String) {
-        mainScope.launch {
-            val c = controller ?: return@launch
-            val index = c.currentMediaItemIndex
-            val current = c.getMediaItemAt(index)
-            val configuration = Media3MediaItem.SubtitleConfiguration.Builder(Uri.parse(uri))
-                .setMimeType(mimeType)
-                .setLabel(label)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            val existing = current.localConfiguration?.subtitleConfigurations.orEmpty()
-            val withSubtitle = current.buildUpon()
-                .setSubtitleConfigurations(existing + configuration)
-                .build()
-            c.replaceMediaItem(index, withSubtitle)
-            // An earlier "subtitles off" selection would hide the side-loaded track.
-            c.trackSelectionParameters = c.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                .build()
+        launchSerial {
+            // Through awaitController, as in selectTrack above.
+            val c = awaitController() ?: return@launchSerial
+            attachExternalSubtitle(c, uri, mimeType, label)
         }
+    }
+
+    /**
+     * Attaches an external subtitle to the controller's *current* item and
+     * un-disables the text track type so an earlier "subtitles off"
+     * selection cannot hide it. Shared by the manual SAF picker (above)
+     * and sidecar auto-load in [play] (which calls it directly on its
+     * already-awaited controller — re-entering [addExternalSubtitle]
+     * there would deadlock on the serialisation mutex).
+     */
+    private fun attachExternalSubtitle(
+        controller: MediaController,
+        uri: String,
+        mimeType: String,
+        label: String,
+    ) {
+        val index = controller.currentMediaItemIndex
+        val current = controller.getMediaItemAt(index)
+        val configuration = Media3MediaItem.SubtitleConfiguration.Builder(Uri.parse(uri))
+            .setMimeType(mimeType)
+            .setLabel(label)
+            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            .build()
+        val existing = current.localConfiguration?.subtitleConfigurations.orEmpty()
+        val withSubtitle = current.buildUpon()
+            .setSubtitleConfigurations(existing + configuration)
+            .build()
+        controller.replaceMediaItem(index, withSubtitle)
+        controller.trackSelectionParameters = controller.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
     }
 
     override fun stop() {
         // M8 (player-stack review): route the stop through awaitController so
         // the resume-position write and the controller.stop() see the same
         // (possibly just-reconnected) controller instance.
-        mainScope.launch {
-            val c = awaitController() ?: return@launch
+        launchSerial {
+            val c = awaitController() ?: return@launchSerial
             saveResumePosition(c)
             c.stop()
         }
@@ -479,23 +707,6 @@ class MediaControllerPlayerController @Inject constructor(
         val mediaItemId = c.currentMediaItem?.mediaId?.toLongOrNull() ?: return
         runCatching { positionStore.put(mediaItemId, c.currentPosition.coerceAtLeast(0)) }
     }
-
-    private suspend fun applyResumePosition(startIndex: Int, queue: List<MediaItem>) {
-        val item = queue.getOrNull(startIndex) ?: return
-        val resumeEnabled = runCatching { userSettings.settings.first().resumePlayback }.getOrDefault(true)
-        if (!resumeEnabled) return
-        val saved = runCatching { positionStore.get(item.id) }.getOrNull() ?: return
-        // M3 (data-layer review): fall back to the live controller duration when the
-        // domain item's durationMs is 0 (common for network streams where metadata
-        // isn't known until after prepare). Skip trivial/near-end positions.
-        val liveDuration = controller?.duration?.takeIf { it > 0 } ?: 0L
-        val effectiveDuration = maxOf(item.durationMs, liveDuration)
-        val maxResume = effectiveDuration - END_RESUME_GUARD_MS
-        if (saved > START_RESUME_GUARD_MS && saved < maxResume) {
-            controller?.seekTo(startIndex, saved)
-        }
-    }
-
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -731,5 +942,12 @@ class MediaControllerPlayerController @Inject constructor(
         /** Bounded wait for the async MediaController connect (see [awaitController]). */
         const val CONTROLLER_WAIT_TIMEOUT_MS = 2_500L
         const val CONTROLLER_POLL_MS = 50L
+
+        /** Bounded reconnect attempts after a disconnect / failed first connect (see [attemptReconnect]). */
+        const val MAX_RECONNECT_ATTEMPTS = 3
+        const val RECONNECT_BACKOFF_MS = 500L
+
+        /** Sidecar subtitle extensions probed by auto-load, first match wins (see [resolveSidecarSubtitle]). */
+        val SIDECAR_SUBTITLE_EXTENSIONS = listOf("srt", "vtt", "ttml", "ass", "ssa")
     }
 }

@@ -115,6 +115,7 @@ fun VeloxNavHost(
             ) {
                 PlaylistsScreen(
                     onPlaylistClick = { navController.navigate(VeloxRoute.PlaylistDetail(it)) },
+                    onMediaItemClick = ::openMediaItem,
                     windowSizeClass = windowSizeClass,
                 )
             }

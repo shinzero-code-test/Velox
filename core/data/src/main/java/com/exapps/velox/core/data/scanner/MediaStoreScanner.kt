@@ -39,6 +39,15 @@ class MediaStoreScanner @Inject constructor(
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) {
 
+    /**
+     * B03 (audit v1.11): a per-type query failure (null cursor, or the
+     * provider throwing) fails the whole scan by throwing. Callers must
+     * treat a throw as "abort the rescan, mutate nothing" — an empty list
+     * for one type must never be mistaken for a genuinely empty collection,
+     * or stale-row deletion would wipe the other type's rows (and with them
+     * favourites and tag-editor overrides). A successful query over a
+     * genuinely empty collection still returns an empty list for that type.
+     */
     suspend fun scan(): ScanResult = withContext(ioDispatcher) {
         val audioItems = scanAudio()
         val videoItems = scanVideo()
@@ -108,7 +117,10 @@ class MediaStoreScanner @Inject constructor(
             baseSelection
         }
 
-        context.contentResolver.query(collection, projection, selection, null, null)?.use { cursor ->
+        // B03: a null cursor is a failed query, not an empty library — throw
+        // so the rescan aborts before any row is deleted (see scan()).
+        (context.contentResolver.query(collection, projection, selection, null, null)
+            ?: throw IllegalStateException("MediaStore audio query returned no cursor")).use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
             val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
             val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
@@ -164,7 +176,10 @@ class MediaStoreScanner @Inject constructor(
             MediaStore.Video.Media.SIZE,
         )
 
-        context.contentResolver.query(collection, projection, pendingTrashSelection(), null, null)?.use { cursor ->
+        // B03: as in scanAudio — a null cursor aborts the rescan, it does not
+        // mean "no videos on this device".
+        (context.contentResolver.query(collection, projection, pendingTrashSelection(), null, null)
+            ?: throw IllegalStateException("MediaStore video query returned no cursor")).use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
             val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.TITLE)
             val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)

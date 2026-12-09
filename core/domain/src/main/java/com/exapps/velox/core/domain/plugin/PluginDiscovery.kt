@@ -5,17 +5,15 @@ package com.exapps.velox.core.domain.plugin
  * foundation. The [PluginDiscovery] interface lets a host
  * implementation enumerate installed APKs that advertise the
  * `com.exapps.velox.MEDIA_SOURCE_PROVIDER` intent filter and
- * return each as a [MediaSourceProvider] (loaded via reflection
- * or DexClassLoader, depending on the host's security model).
+ * return each as a [MediaSourceProvider].
  *
- * For v1.8.0 the host returns an empty list — no third-party
- * plugin is on the horizon yet, and adding APK loading with
- * signature-permission + DexClassLoader is its own can of
- * security worms. The interface exists so the Settings → About
- * → Plugins screen can show "no plugins installed" without
- * a separate code path, and so the registry's `@IntoSet` wiring
- * accepts a discovery-based provider as easily as a Hilt-bound
- * one.
+ * The host implementation (`:core:data`) walks PackageManager,
+ * gates on the signature-level `PLUGIN_HOST` permission, loads
+ * the provider class via `PathClassLoader` with
+ * `initialize = false`, and only instantiates classes verified
+ * assignable to [MediaSourceProvider] with a public no-arg
+ * constructor (audit P-1, v1.11.0). The registry calls
+ * [discover] exactly once and caches the result.
  */
 interface PluginDiscovery {
     /** Enumerate every installed plugin. Order is undefined. */

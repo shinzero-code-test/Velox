@@ -31,7 +31,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -42,6 +41,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.exapps.velox.core.common.util.ScreenState
 import com.exapps.velox.core.domain.model.Album
@@ -63,9 +64,6 @@ import com.exapps.velox.core.ui.theme.VeloxSpacing
 import com.exapps.velox.core.ui.theme.VeloxTheme
 import com.exapps.velox.core.ui.theme.accentColor
 import com.exapps.velox.core.ui.theme.glassOutlineColor
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 
 /**
  * SCREEN_HOME_LIBRARY.md. This is the screen the master prompt's Phase 0 exit
@@ -137,22 +135,48 @@ private fun LibrarySinglePane(
     val context = LocalContext.current
 
     val permissionsToRequest = rememberMediaPermissions()
+    // H-5: shouldShowRequestPermissionRationale() is false before the
+    // first-ever request, so "permanently denied" may only be reported
+    // once a request has actually been made (rememberSaveable so the
+    // fact survives process death / language recreation, matching the
+    // system-side rationale state). permissionCheckEpoch is bumped on
+    // every result and on ON_RESUME so the denial check is recomputed
+    // instead of serving the stale value from a remember() keyed on
+    // the constant permission array.
+    var hasRequestedPermission by rememberSaveable { mutableStateOf(false) }
+    var permissionCheckEpoch by remember { mutableStateOf(0) }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
+        hasRequestedPermission = true
+        permissionCheckEpoch++
         val mediaGranted = results
             .filterKeys { it != Manifest.permission.POST_NOTIFICATIONS }
             .values.any { it }
         viewModel.onMediaPermissionResult(mediaGranted)
     }
-    val activity = context as? android.app.Activity
-    val isPermanentlyDenied = remember(permissionsToRequest) {
-        permissionsToRequest
+    val activity = context.findActivity()
+    val isPermanentlyDenied = remember(permissionsToRequest, hasRequestedPermission, permissionCheckEpoch) {
+        hasRequestedPermission && permissionsToRequest
             .filter { it != Manifest.permission.POST_NOTIFICATIONS }
             .any { permission ->
                 ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED &&
                     activity != null && !activity.shouldShowRequestPermissionRationale(permission)
             }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        permissionCheckEpoch++
+        // Re-sync the grant state: the user may have granted (or
+        // revoked) the permission in system Settings while away.
+        // The ViewModel only rescans on a denied -> granted
+        // transition, so the duplicate report alongside the
+        // first-composition LaunchedEffect below is harmless.
+        val grantedNow = permissionsToRequest
+            .filter { it != Manifest.permission.POST_NOTIFICATIONS }
+            .any { permission ->
+                ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+            }
+        viewModel.onMediaPermissionResult(grantedNow)
     }
 
     LaunchedEffect(Unit) {
@@ -287,22 +311,48 @@ private fun LibraryTwoPane(
     val context = LocalContext.current
 
     val permissionsToRequest = rememberMediaPermissions()
+    // H-5: shouldShowRequestPermissionRationale() is false before the
+    // first-ever request, so "permanently denied" may only be reported
+    // once a request has actually been made (rememberSaveable so the
+    // fact survives process death / language recreation, matching the
+    // system-side rationale state). permissionCheckEpoch is bumped on
+    // every result and on ON_RESUME so the denial check is recomputed
+    // instead of serving the stale value from a remember() keyed on
+    // the constant permission array.
+    var hasRequestedPermission by rememberSaveable { mutableStateOf(false) }
+    var permissionCheckEpoch by remember { mutableStateOf(0) }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
+        hasRequestedPermission = true
+        permissionCheckEpoch++
         val mediaGranted = results
             .filterKeys { it != Manifest.permission.POST_NOTIFICATIONS }
             .values.any { it }
         viewModel.onMediaPermissionResult(mediaGranted)
     }
-    val activity = context as? android.app.Activity
-    val isPermanentlyDenied = remember(permissionsToRequest) {
-        permissionsToRequest
+    val activity = context.findActivity()
+    val isPermanentlyDenied = remember(permissionsToRequest, hasRequestedPermission, permissionCheckEpoch) {
+        hasRequestedPermission && permissionsToRequest
             .filter { it != Manifest.permission.POST_NOTIFICATIONS }
             .any { permission ->
                 ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED &&
                     activity != null && !activity.shouldShowRequestPermissionRationale(permission)
             }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        permissionCheckEpoch++
+        // Re-sync the grant state: the user may have granted (or
+        // revoked) the permission in system Settings while away.
+        // The ViewModel only rescans on a denied -> granted
+        // transition, so the duplicate report alongside the
+        // first-composition LaunchedEffect below is harmless.
+        val grantedNow = permissionsToRequest
+            .filter { it != Manifest.permission.POST_NOTIFICATIONS }
+            .any { permission ->
+                ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+            }
+        viewModel.onMediaPermissionResult(grantedNow)
     }
 
     LaunchedEffect(Unit) {
@@ -316,6 +366,12 @@ private fun LibraryTwoPane(
 
     var selectedKey by rememberSaveable(stateSaver = CollectionKeySaver) {
         mutableStateOf<CollectionKey?>(null)
+    }
+    // H-2: the pane's tracks flow lives in the ViewModel keyed by
+    // this selection; syncing here keeps a single owner for the
+    // stream instead of a per-key stateIn in composition.
+    LaunchedEffect(selectedKey) {
+        viewModel.onCollectionSelected(selectedKey)
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -415,8 +471,12 @@ private fun LibraryTwoPane(
 }
 
 /**
- * The detail pane's content for the currently-selected [key]. Owns
- * its own state-in flow so a new key cancels the previous one cleanly.
+ * The detail pane's content for the currently-selected [key].
+ * The tracks flow is owned by the ViewModel
+ * ([LibraryViewModel.selectedCollectionTracks], keyed by the
+ * pane selection via flatMapLatest), so a new key cancels the
+ * previous collection cleanly instead of leaking one eager
+ * stateIn per key in composition.
  */
 @Composable
 private fun CollectionPaneContent(
@@ -424,27 +484,39 @@ private fun CollectionPaneContent(
     viewModel: LibraryViewModel,
     onMediaItemClick: (MediaItem) -> Unit,
 ) {
-    val coroutineScope = rememberCoroutineScope()
-    val tracksState = remember(key) {
-        viewModel.tracksFor(key)
-            .map<List<MediaItem>, ScreenState<List<MediaItem>>> { items ->
-                if (items.isEmpty()) ScreenState.Empty else ScreenState.Content(items)
-            }
-            .stateIn(
-                scope = coroutineScope,
-                started = SharingStarted.Eagerly,
-                initialValue = ScreenState.Loading,
-            )
-    }
+    val tracksState = viewModel.selectedCollectionTracks
     CollectionDetailContent(
         title = key.title,
         tracks = tracksState,
         onTrackClick = { track ->
-            viewModel.onCollectionTrackClick(key, track)
+            // H-3: resolve the queue from the same StateFlow the pane
+            // displays (rows only exist in its Content branch, so the
+            // snapshot is present at tap time). The key-based fallback
+            // covers any transient race via the ViewModel one-shot.
+            val displayedQueue = (tracksState.value as? ScreenState.Content)?.data
+            if (!displayedQueue.isNullOrEmpty()) {
+                viewModel.onTrackClick(track, displayedQueue)
+            } else {
+                viewModel.onCollectionTrackClick(key, track)
+            }
             onMediaItemClick(track)
         },
         onToggleFavorite = viewModel::onToggleFavorite,
     )
+}
+
+/**
+ * Unwraps theme-wrapper contexts to the hosting Activity. A plain
+ * `context as? Activity` cast silently nulls under
+ * `ContextThemeWrapper`, which would disable the permission
+ * rationale check entirely (VeloxNavHost and NetworkScreen already
+ * walk the chain the same way). File-private copy: the helpers in
+ * those modules are private to their files.
+ */
+private tailrec fun android.content.Context.findActivity(): android.app.Activity? = when (this) {
+    is android.app.Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 @Composable

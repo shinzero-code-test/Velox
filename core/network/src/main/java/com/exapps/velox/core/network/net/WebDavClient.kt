@@ -6,6 +6,7 @@ import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -32,10 +33,30 @@ class WebDavClient @javax.inject.Inject constructor() : NetworkClient {
     private fun authHeader(server: NetworkServer): String? =
         server.username.takeIf { it.isNotBlank() }?.let { Credentials.basic(it, server.password) }
 
-    private fun request(server: NetworkServer, url: String): Request.Builder =
-        Request.Builder().url(toHttpUrl(url, server.secure)).apply {
+    private fun request(server: NetworkServer, url: String): Request.Builder {
+        val httpUrl = toHttpUrl(url, server.secure)
+        // C-1 (audit v1.11, security): never attach the configured server's
+        // Basic credentials to a URL on a different host. Playback already
+        // resolves its server by host (VeloxDataSourceFactory), but the
+        // browsing path holds the NetworkServer directly and would happily
+        // send credentials to a server-supplied foreign href. Host-only
+        // comparison (not port): NetworkUrls.root omits the port when it is
+        // the protocol default, so effective-port equality is not reliably
+        // derivable from the stored server record.
+        val targetHost = httpHostOf(httpUrl)
+            ?: throw IllegalStateException("WebDAV URL has no parseable host: $url")
+        val configuredHost = canonicalConfiguredHost(server.host)
+        check(targetHost.equals(configuredHost, ignoreCase = true)) {
+            "Refusing to send WebDAV credentials to foreign host '$targetHost'"
+        }
+        return Request.Builder().url(httpUrl).apply {
             authHeader(server)?.let { header("Authorization", it) }
         }
+    }
+
+    // httpHostOf / canonicalConfiguredHost (the G-3a host gate) live at the
+    // bottom of this file as internal top-level functions so unit tests can
+    // exercise the exact parser the gate uses — behaviour unchanged.
 
     override fun list(server: NetworkServer, url: String): List<NetworkEntry> {
         val body = PROPFIND_BODY.toRequestBody("application/xml".toMediaType())
@@ -100,9 +121,13 @@ class WebDavClient @javax.inject.Inject constructor() : NetworkClient {
             // turned encoded %2F into '/' (splitting names) and '+' into spaces.
             val name = android.net.Uri.decode(href.trimEnd('/').substringAfterLast('/'))
 
+            // C-1: a foreign-host absolute href is dropped here, so it never
+            // surfaces as a tappable entry (the request() gate is the second
+            // line of defence for URLs that arrive by any other path).
+            val entryUrl = absoluteDavUrl(directoryUrl, href) ?: continue
             entries += NetworkEntry(
                 name = name,
-                url = absoluteDavUrl(directoryUrl, href),
+                url = entryUrl,
                 isDirectory = isDirectory,
                 sizeBytes = size,
             )
@@ -112,28 +137,39 @@ class WebDavClient @javax.inject.Inject constructor() : NetworkClient {
         return entries.filterNot { it.url.trimEnd('/') == directoryUrl.trimEnd('/') }
     }
 
-    private fun absoluteDavUrl(directoryUrl: String, href: String): String {
-        if (href.startsWith("dav:") || href.startsWith("davs:") ||
-            href.startsWith("http://") || href.startsWith("https://")
-        ) {
-            return href.trimEnd('/')
-        }
+    /**
+     * B01 + C-1 (audit v1.11): resolve a server href onto the directory's own
+     * dav(s) authority, or return null for a foreign-host absolute href.
+     * Authority extraction must skip the scheme (`dav://nas/…` — taking the
+     * substring before the first `/` yields `"dav:"` and produced the bogus
+     * `dav://http:/…` child URLs). Absolute hrefs on the same host are
+     * grafted onto the directory authority/scheme, which also normalises
+     * `http(s)://` hrefs back to `dav(s)://` so playback host matching works.
+     */
+    private fun absoluteDavUrl(directoryUrl: String, href: String): String? {
         val secure = directoryUrl.startsWith("davs")
         val davScheme = if (secure) "davs" else "dav"
+        val afterScheme = directoryUrl.substringAfter("://", missingDelimiterValue = "")
+        if (afterScheme.isEmpty()) return null
+        val directoryAuthority = afterScheme.substringBefore('/')
+        val directoryHost = httpHostOf(directoryUrl) ?: return null
+
+        val hrefSchemeEnd = href.indexOf("://")
+        if (hrefSchemeEnd >= 0) {
+            val hrefHost = httpHostOf(href) ?: return null
+            if (!hrefHost.equals(directoryHost, ignoreCase = true)) return null
+            val hrefAfterScheme = href.substring(hrefSchemeEnd + 3)
+            val hrefAuthority = hrefAfterScheme.substringBefore('/')
+            val path = hrefAfterScheme.substringAfter(hrefAuthority, missingDelimiterValue = "")
+            return "$davScheme://$directoryAuthority${path.ifEmpty { "/" }}".trimEnd('/')
+        }
 
         // RFC 4918 §5.3 allows servers to answer with relative refs:
         //  - "/music/song.mp3" → authority-absolute → graft onto scheme+authority
         //  - "song.mp3"        → relative to the CURRENT directory (M7), not root.
-        val httpUrl = toHttpUrl(directoryUrl, secure).trimEnd('/')
-        val authority = httpUrl.substringBefore('/')
-        val currentPath = httpUrl.substringAfter(authority, "") // e.g. "/music/rock/"
-
-        val resolvedPath = if (href.startsWith("/")) {
-            href
-        } else {
-            val parentDir = currentPath.substringBeforeLast('/', missingDelimiterValue = "/")
-            parentDir.trimEnd('/') + "/" + href
-        }
+        val currentPath = "/" + afterScheme.substringAfter('/', missingDelimiterValue = "")
+        val directoryPath = if (currentPath.endsWith("/")) currentPath else "$currentPath/"
+        val resolvedPath = if (href.startsWith("/")) href else directoryPath + href
 
         // Collapse any "./" or "../" the server emitted.
         val segments = mutableListOf<String>()
@@ -144,7 +180,7 @@ class WebDavClient @javax.inject.Inject constructor() : NetworkClient {
                 else -> segments += segment
             }
         }
-        return "$davScheme://$authority/" + segments.joinToString("/")
+        return "$davScheme://$directoryAuthority/" + segments.joinToString("/")
     }
 
     override fun openStream(server: NetworkServer, url: String, positionMs: Long): InputStream {
@@ -203,3 +239,41 @@ private fun nodeListToList(list: org.w3c.dom.NodeList): List<org.w3c.dom.Node> =
 // Conservative ms→bytes estimate for range-request starts (~16 Mbps video).
 // ExoPlayer corrects via its own byte-precise re-seeks.
 private const val APPROX_BYTES_PER_MS = 2048L
+
+/**
+ * Canonical host of [url] as parsed by OkHttp itself, or null when the
+ * URL is unparseable (callers treat null as foreign — fail closed).
+ * G-3a (security gate): this must not hand-roll authority splitting.
+ * OkHttp's `HttpUrl` parser terminates the authority at `@`, `/`, `\`,
+ * `?` and `#`, whereas a split on `/` plus last-`@` misreads shapes like
+ * `https://attacker?@configured/…`, `https://attacker#@configured/…` and
+ * `https://attacker\@configured/…` as the configured host while OkHttp
+ * actually connects to `attacker`. Parsing with `HttpUrl` makes the gate
+ * agree with the client that ultimately opens the socket by construction.
+ * dav/davs URLs are mapped onto http/https first, as `HttpUrl` only
+ * accepts those schemes; any other scheme fails parsing → null.
+ * `internal` top-level (not a private method) so [WebDavHostParsingTest]
+ * can pin the gate parser directly; OkHttp `HttpUrl` is pure JVM, so the
+ * test needs no Android classes.
+ */
+internal fun httpHostOf(url: String): String? {
+    val parseableUrl = when {
+        url.startsWith("davs://", ignoreCase = true) ->
+            "https://" + url.substringAfter("://")
+        url.startsWith("dav://", ignoreCase = true) ->
+            "http://" + url.substringAfter("://")
+        else -> url
+    }
+    return runCatching { parseableUrl.toHttpUrlOrNull()?.host }
+        .getOrNull().takeIf { !it.isNullOrEmpty() }
+}
+
+/** Canonical form of the configured server host, via the same `HttpUrl`
+ * parser (lower-cased, punycoded, IPv6 brackets stripped), so the
+ * comparison is canonical-vs-canonical. Falls back to the
+ * bracket-stripped raw value when the stored host is not parseable
+ * inside a synthetic URL (e.g. an unbracketed IPv6 literal). */
+internal fun canonicalConfiguredHost(configuredHost: String): String {
+    val raw = configuredHost.trim()
+    return httpHostOf("http://$raw/") ?: raw.removePrefix("[").removeSuffix("]")
+}

@@ -84,12 +84,25 @@ class NowPlayingViewModel @Inject constructor(
     private var sleepTimerJob: Job? = null
     private var watchedTrackId: Long? = null
 
+    // Last snapshot observed for [watchedTrackId] while it was current. The
+    // END_OF_TRACK watcher below needs this to tell a natural finish (the
+    // watched track was observed at/near its end, or already ENDED) apart
+    // from a manual skip (the watched track was nowhere near its end).
+    private var watchedLastPositionMs: Long = 0L
+    private var watchedLastDurationMs: Long = 0L
+    private var watchedLastEnded: Boolean = false
+
     init {
-        // Sleep-timer watch: end-of-track fires only on a natural ENDED transition
-        // (M11), and end-of-queue fires when the last item is at ENDED. Manual
-        // skipNext/skipPrevious changes `currentItem.id` without changing
-        // status, so a transition-by-id approach was cancelling the timer on
-        // every user-initiated skip.
+        // Sleep-timer watch: end-of-track fires only on a natural finish of
+        // the watched track (M11), and end-of-queue fires when the last item
+        // is at ENDED. Manual skipNext/skipPrevious changes `currentItem.id`
+        // without the watched track having ended, so a transition-by-id
+        // approach alone would cancel the timer on every user-initiated skip;
+        // the snapshot above is what separates the two cases. The previous
+        // watcher additionally required the *new* item to already report
+        // ENDED, which a natural auto-advance never does (the next item
+        // arrives READY/BUFFERING) and a queue-end never satisfies either
+        // (the id does not change) — so END_OF_TRACK could never fire.
         //
         // L17 (features review): the player state is collected for the
         // lifetime of the VM. We accept the (negligible) battery tradeoff
@@ -103,21 +116,52 @@ class NowPlayingViewModel @Inject constructor(
                 when (_sleepTimer.value) {
                     SleepTimerOption.END_OF_TRACK -> {
                         val currentId = playback.currentItem?.id
-                        if (watchedTrackId == null) {
+                        if (currentId == null) {
+                            // No current item: keep the watch as it stands.
+                        } else if (watchedTrackId == null) {
                             watchedTrackId = currentId
-                        } else if (
-                            currentId != null && currentId != watchedTrackId &&
-                            playback.status == com.exapps.velox.core.domain.player.PlaybackStatus.ENDED
-                        ) {
-                            // Natural end of the watched track: pause and disarm.
-                            playerController.pause()
-                            setSleepTimer(SleepTimerOption.OFF)
-                        }
-                        // L20 (features review): REPEAT_ONE keeps the same id
-                        // looping, so update the watch whenever the same track
-                        // continues playing rather than only on first observation.
-                        if (playback.status != com.exapps.velox.core.domain.player.PlaybackStatus.ENDED) {
-                            watchedTrackId = currentId
+                            recordWatchedSnapshot(playback)
+                        } else if (currentId == watchedTrackId) {
+                            if (playback.status == com.exapps.velox.core.domain.player.PlaybackStatus.ENDED &&
+                                !watchedLastEnded
+                            ) {
+                                // Natural end with no auto-advance (last
+                                // queued item, repeat off): pause and disarm.
+                                // The `!watchedLastEnded` guard stops a timer
+                                // armed while already ENDED firing instantly.
+                                playerController.pause()
+                                setSleepTimer(SleepTimerOption.OFF)
+                            } else {
+                                // Still on the watched track. L20 (features
+                                // review): REPEAT_ONE keeps the same id
+                                // looping (position wraps, status stays
+                                // READY), so refresh the snapshot here —
+                                // a later loop wrap must not look like the
+                                // track ended.
+                                recordWatchedSnapshot(playback)
+                            }
+                        } else {
+                            // The current item changed. It counts as a
+                            // natural finish only if the watched track was
+                            // already ENDED or last seen within
+                            // [END_OF_TRACK_EPSILON_MS] of its duration
+                            // (the position poll runs every 500 ms, so the
+                            // final position before auto-advance is easily
+                            // missed). A manual skip in the final second
+                            // therefore also disarms — an accepted edge of
+                            // observing only the domain state flow.
+                            val naturallyEnded = watchedLastEnded ||
+                                (watchedLastDurationMs > 0L &&
+                                    watchedLastPositionMs >= watchedLastDurationMs - END_OF_TRACK_EPSILON_MS)
+                            if (naturallyEnded) {
+                                playerController.pause()
+                                setSleepTimer(SleepTimerOption.OFF)
+                            } else {
+                                // Manual skip / queue jump: re-arm the
+                                // watch on the new track (v1.0.7 behaviour).
+                                watchedTrackId = currentId
+                                recordWatchedSnapshot(playback)
+                            }
                         }
                     }
 
@@ -135,6 +179,13 @@ class NowPlayingViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    /** Refreshes the last-observed snapshot for the currently watched track. */
+    private fun recordWatchedSnapshot(playback: PlaybackState) {
+        watchedLastPositionMs = playback.positionMs
+        watchedLastDurationMs = playback.durationMs
+        watchedLastEnded = playback.status == com.exapps.velox.core.domain.player.PlaybackStatus.ENDED
     }
 
     fun onPlayPause() = playerController.playPause()
@@ -191,6 +242,38 @@ class NowPlayingViewModel @Inject constructor(
         // would make subsequent UI look like the timer is on while
         // nothing is happening. Validate first; only commit state when
         // we actually have a duration to schedule.
+        //
+        // OFF, END_OF_TRACK and END_OF_QUEUE carry no duration, so they
+        // must be handled before the timed branch: previously they all
+        // hit `option.minutes ?: return`, which meant END_OF_TRACK /
+        // END_OF_QUEUE never armed and — worse — choosing Off while a
+        // timed timer ran left the old job counting down untouched.
+        when (option) {
+            SleepTimerOption.OFF -> {
+                sleepTimerJob?.cancel()
+                sleepTimerJob = null
+                watchedTrackId = null
+                watchedLastPositionMs = 0L
+                watchedLastDurationMs = 0L
+                watchedLastEnded = false
+                _sleepTimer.value = SleepTimerOption.OFF
+                playerController.setVolume(1f) // reset any in-progress fade
+                return
+            }
+
+            SleepTimerOption.END_OF_TRACK, SleepTimerOption.END_OF_QUEUE -> {
+                sleepTimerJob?.cancel()
+                sleepTimerJob = null
+                _sleepTimer.value = option
+                watchedTrackId = state.value.currentItem?.id
+                recordWatchedSnapshot(state.value)
+                playerController.setVolume(1f) // reset any in-progress fade
+                return
+            }
+
+            else -> Unit
+        }
+
         val minutes = when (option) {
             SleepTimerOption.CUSTOM -> customMinutes?.takeIf { it > 0 } ?: return
             else -> option.minutes ?: return
@@ -199,6 +282,7 @@ class NowPlayingViewModel @Inject constructor(
         _sleepTimer.value = option
         sleepTimerJob?.cancel()
         watchedTrackId = state.value.currentItem?.id
+        recordWatchedSnapshot(state.value)
         playerController.setVolume(1f) // reset any in-progress fade
 
         sleepTimerJob = viewModelScope.launch {
@@ -392,3 +476,11 @@ class NowPlayingViewModel @Inject constructor(
 
 
 private const val SLEEP_FADE_MS = 10_000L
+
+/**
+ * How close to its duration the watched track must last have been observed
+ * for an item change to count as a natural finish. The position poll runs
+ * every 500 ms, so 1 s covers one missed poll without letting an ordinary
+ * mid-track manual skip disarm the timer.
+ */
+private const val END_OF_TRACK_EPSILON_MS = 1_000L

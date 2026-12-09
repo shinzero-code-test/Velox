@@ -14,6 +14,7 @@ import com.exapps.velox.core.domain.theme.ThemeDefinition
 import com.exapps.velox.core.domain.theme.ThemeRegistry
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -110,7 +111,10 @@ class SettingsViewModel @Inject constructor(
     fun setAccentIndex(index: Int) = viewModelScope.launch { preferences.setAccentIndex(index) }
 
     // Phase 3 / Milestone 2 — Theme engine.
-    fun selectTheme(themeId: String) = viewModelScope.launch {
+    // H-4: setActive() re-scans the theme files (bundled assets +
+    // filesDir), so it must not run on the Main dispatcher that
+    // viewModelScope.launch defaults to.
+    fun selectTheme(themeId: String) = viewModelScope.launch(Dispatchers.IO) {
         themeRegistry.setActive(themeId)
     }
 
@@ -119,19 +123,62 @@ class SettingsViewModel @Inject constructor(
     }
 
     /**
-     * Import a theme file via SAF. Returns the new theme id on success
-     * (the caller can navigate to it), or `null` on parse failure
-     * (the caller surfaces a localized error). IO is on
-     * `Dispatchers.IO`; the registry call also runs on the calling
-     * coroutine but is non-blocking (just DataStore + file copy).
+     * Import a theme file via SAF. Returns the imported theme's id
+     * on success (the caller selects it), or `null` on parse failure
+     * (the caller surfaces a localized error). All file IO runs on
+     * `Dispatchers.IO`: the screen launches this from a Main
+     * `rememberCoroutineScope`, and `importFromUri` / `available()`
+     * both read and write theme files.
+     *
+     * `ThemePreferences.importFromUri` lives in `:core:data` (DATA
+     * lane) and returns the copied file's size, not the parsed id,
+     * so the imported theme is identified here by diffing the
+     * available list before/after (a new or changed definition).
+     * The previous code returned the first theme in the
+     * name-sorted list — usually a bundled theme — and the screen
+     * silently activated that instead of the import (M-12).
+     * Re-importing a byte-identical file produces no diff; that
+     * case falls back to the rewritten file's stamp.
      */
     suspend fun importTheme(uri: android.net.Uri): String? {
         return runCatching {
-            themePreferences.importFromUri(uri)
-            val themes = themeRegistry.available()
-            _availableThemes.value = themes
-            themes.firstOrNull { it.id != null }?.id
+            withContext(Dispatchers.IO) {
+                val beforeThemes = themeRegistry.available()
+                val beforeStamps = themeFileStamps()
+                themePreferences.importFromUri(uri)
+                val themes = themeRegistry.available()
+                _availableThemes.value = themes
+                themes.firstOrNull { candidate -> beforeThemes.none { it == candidate } }?.id
+                    ?: themeIdFromRewrittenFile(beforeStamps, themes)
+            }
         }.getOrNull()
+    }
+
+    /** Filename → last-modified snapshot of `filesDir/themes/`. IO only. */
+    private fun themeFileStamps(): Map<String, Long> =
+        java.io.File(context.filesDir, "themes")
+            .listFiles { file -> file.isFile && file.name.endsWith(".json") }
+            ?.associate { it.name to it.lastModified() }
+            .orEmpty()
+
+    /**
+     * Identical re-import fallback: the import rewrites
+     * `{themeId}.json` in `filesDir/themes/` (see
+     * `ThemePreferences.importFromUri`), so the changed/newest file
+     * names the imported theme. IO only; returns null when no
+     * candidate matches a known theme id.
+     */
+    private fun themeIdFromRewrittenFile(
+        beforeStamps: Map<String, Long>,
+        themes: List<ThemeDefinition>,
+    ): String? {
+        val changed = java.io.File(context.filesDir, "themes")
+            .listFiles { file -> file.isFile && file.name.endsWith(".json") }
+            ?.filter { beforeStamps[it.name] != it.lastModified() }
+            ?.maxByOrNull { it.lastModified() }
+            ?: return null
+        val candidateId = changed.name.removeSuffix(".json")
+        return candidateId.takeIf { id -> themes.any { it.id == id } }
     }
     fun setLanguage(language: AppLanguage) {
         // Update the in-memory locale BEFORE persisting so the recreate() triggered by

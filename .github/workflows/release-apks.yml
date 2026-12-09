@@ -17,6 +17,9 @@ jobs:
   build-release:
     name: Build signed APKs (all ABIs) & publish release
     runs-on: ubuntu-latest
+    # Audit F9: observed successful runs take at most ~11 minutes; 30 is a
+    # generous bound that still stops a hung job burning runner minutes.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,6 +64,89 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew :app:assembleRelease -Pvelox.abiSplits=true --stacktrace
+
+      # Post-build verification (audit F6/F4): never publish an APK whose
+      # signature does not verify, and never publish one whose badged
+      # versionName disagrees with the release tag (the v1.9.0 tag once
+      # shipped APKs badged 1.9.1). Both checks are blocking: a failed
+      # release is recoverable (fix the version, re-tag), a silently
+      # mismatched artefact is not. versionCode cannot be derived from
+      # the tag, so it is parsed, validated as numeric and logged for
+      # audit. The tools come from the newest installed SDK build-tools
+      # directory; AGP cannot have produced these APKs without
+      # build-tools being present on the runner. The step also echoes
+      # each APK's uses-permission badging lines for security gate G-4
+      # (tmp/review/audit-v111-security-gate.md) — evidence only, not a
+      # blocking check; the merged-manifest artefact below is the
+      # inspectable record.
+      - name: Verify APK signatures and badging
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXPECTED_VERSION="${TAG#v}"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}"/build-tools/*/ | sort -V | tail -n 1)"
+          APKSIGNER="${BUILD_TOOLS}apksigner"
+          AAPT2="${BUILD_TOOLS}aapt2"
+          echo "Using build-tools: ${BUILD_TOOLS%/}"
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/app-*-release.apk)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::No release APKs found under app/build/outputs/apk/release/"
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
+            echo "Verifying ${apk}"
+            if ! "${APKSIGNER}" verify "${apk}"; then
+              echo "::error::apksigner verification failed for ${apk}"
+              exit 1
+            fi
+            badging="$("${AAPT2}" dump badging "${apk}")"
+            version_name="$(printf '%s\n' "${badging}" | grep -o "versionName='[^']*'" | head -n 1 | cut -d"'" -f2 || true)"
+            version_code="$(printf '%s\n' "${badging}" | grep -o "versionCode='[^']*'" | head -n 1 | cut -d"'" -f2 || true)"
+            echo "  versionName=${version_name} versionCode=${version_code}"
+            echo "  uses-permission lines:"
+            printf '%s\n' "${badging}" | grep '^uses-permission' | sed 's/^/    /' || true
+            if [ -z "${version_code}" ] || ! printf '%s' "${version_code}" | grep -qE '^[0-9]+$'; then
+              echo "::error::Could not parse a numeric versionCode from ${apk} badging"
+              exit 1
+            fi
+            if [ "${version_name}" != "${EXPECTED_VERSION}" ]; then
+              echo "::error::${apk} is badged versionName=${version_name} but tag ${TAG} expects ${EXPECTED_VERSION}. Set versionName in app/build.gradle.kts to match the tag (and bump versionCode), then re-tag."
+              exit 1
+            fi
+          done
+          echo "All ${#apks[@]} APK(s) verified: signatures OK, versionName ${EXPECTED_VERSION} matches tag ${TAG}."
+
+      # Security gate G-4 evidence (see ci.yml staging step for rationale):
+      # resolve the release merged manifest with find (AGP intermediates
+      # layout is version-dependent), echo its uses-permission lines, and
+      # stage a copy at a stable path for upload as `merged-manifest-release`
+      # so the gate owner can inspect INTERNET (exactly once), cleartext,
+      # debuggable and the exported set on the shipped artefact. Evidence
+      # is best-effort (warn, not error): the blocking release checks are
+      # signature + badging above.
+      - name: Stage release merged manifest (G-4 evidence)
+        if: always()
+        run: |
+          mkdir -p merged-manifest-evidence
+          manifest="$(find app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*' | grep '/release/' | sort | head -n 1 || true)"
+          if [ -n "${manifest}" ] && [ -f "${manifest}" ]; then
+            echo "Merged manifest: ${manifest}"
+            echo "--- uses-permission lines ---"
+            grep 'uses-permission' "${manifest}" || echo "(no uses-permission lines found)"
+            echo "--- end uses-permission lines ---"
+            cp "${manifest}" merged-manifest-evidence/AndroidManifest.xml
+          else
+            echo "::warning::Release merged manifest not found under app/build/intermediates (AGP layout may differ; listing AndroidManifest.xml files that do exist)"
+            find app/build/intermediates -name AndroidManifest.xml | head -n 50 || true
+          fi
+
+      - name: Upload release merged manifest (G-4)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merged-manifest-release
+          path: merged-manifest-evidence/AndroidManifest.xml
+          if-no-files-found: warn
 
       - name: Rename APKs
         run: |

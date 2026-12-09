@@ -19,4 +19,9 @@
     <!-- Additional effects (§5) -->
     <string name="equalizer_bass_boost">Bass boost</string>
     <string name="equalizer_virtualizer">Virtualizer</string>
+
+    <!-- Band slider accessibility (M-9) -->
+    <string name="equalizer_band_description">Band %1$s, %2$d decibels</string>
+    <string name="equalizer_band_increase">Increase band level</string>
+    <string name="equalizer_band_decrease">Decrease band level</string>
 </resources>

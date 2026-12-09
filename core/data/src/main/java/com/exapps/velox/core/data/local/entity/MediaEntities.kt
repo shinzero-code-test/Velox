@@ -55,7 +55,7 @@ data class ArtistEntity(
     val artworkUri: String?,
 )
 
-/** Read-only snapshot of everything a rescan's REPLACE-upsert would otherwise wipe
+/** Read-only snapshot of everything a rescan's whole-row upsert would otherwise wipe
  * (see MediaItemDao) — user-edited metadata plus favourites and play statistics. */
 data class UserMetadataProjection(
     val id: Long,

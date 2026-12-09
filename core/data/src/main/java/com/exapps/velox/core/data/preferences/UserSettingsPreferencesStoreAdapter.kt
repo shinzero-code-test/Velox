@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -34,6 +35,12 @@ class UserSettingsPreferencesStoreAdapter @Inject constructor(
 
     override val preferSoftware: StateFlow<Boolean> = preferences.settings
         .map { it.decoderPreference == DecoderPreference.SOFTWARE }
+        // B07 (audit v1.11): keep the synchronous cache single-sourced from the
+        // same upstream the StateFlow carries. primeCache() warms it at app
+        // start; this onEach keeps it correct when the user changes the setting
+        // mid-session. Previously the cache was only written by primeCache(),
+        // which nothing called, so preferSoftwareCached() read false forever.
+        .onEach { cachedPreferSoftware = it }
         // Eagerly start the upstream so the first reader sees the primed
         // value rather than a default. The application scope outlives any
         // single consumer.

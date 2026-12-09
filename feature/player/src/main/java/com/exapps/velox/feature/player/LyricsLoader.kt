@@ -25,7 +25,12 @@ class LyricsLoader @Inject constructor() {
         val isEmpty: Boolean get() = syncedLines.isEmpty() && plainText.isNullOrBlank()
     }
 
-    suspend fun load(item: MediaItem): Lyrics = runCatching { loadUnsafe(item) }.getOrDefault(Lyrics(emptyList(), null))
+    // M7: sidecar reads are file IO; the caller maps loads on the main
+    // dispatcher (viewModelScope flow), so hop to IO here — mirroring
+    // ChaptersLoader — instead of blocking the UI thread on readText().
+    suspend fun load(item: MediaItem): Lyrics = withContext(Dispatchers.IO) {
+        runCatching { loadUnsafe(item) }.getOrDefault(Lyrics(emptyList(), null))
+    }
 
     private fun loadUnsafe(item: MediaItem): Lyrics {
         val folder = item.folderPath ?: return empty()

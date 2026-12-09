@@ -192,12 +192,16 @@ class RecommendationEngineImpl @Inject constructor(
         // rock/electronic/hip-hop/metal/pop genre. Mellow =
         // everything else. (Round 1's heuristic — a real
         // classifier can replace it.)
-        val cutoff = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000
-        val recent = history.filter { it.playedAtEpochSeconds >= cutoff }
+        // B08 (audit v1.11): play_history timestamps are epoch SECONDS. The
+        // cutoff must be computed in seconds too — a millisecond cutoff made
+        // `recent` permanently empty and the matrix fell back to uniform 0.5.
+        val cutoffEpochSeconds = System.currentTimeMillis() / 1000 - 30L * 24 * 60 * 60
+        val recent = history.filter { it.playedAtEpochSeconds >= cutoffEpochSeconds }
         val todMatrix = TimeOfDayMatrix()
         for (entry in recent) {
             val item = mediaItemDao.getById(entry.mediaItemId) ?: continue
-            val tod = timeOfDayBucket(entry.playedAtEpochSeconds)
+            // timeOfDayBucket takes epoch milliseconds; history is in seconds.
+            val tod = timeOfDayBucket(entry.playedAtEpochSeconds * 1000)
             val energy = energyBucket(item)
             todMatrix.add(tod, energy, 1.0)
         }
@@ -370,30 +374,39 @@ private class TimeOfDayMatrix {
     }
 }
 
+/** B06 (audit v1.11): session-split threshold, in the same unit as
+ * [PlayHistoryEntity.playedAtEpochSeconds] — seconds, not milliseconds. The
+ * previous `30 * 60 * 1000` made the threshold ~20.8 days, so sessions
+ * effectively never split. */
+private const val SESSION_GAP_SECONDS = 30L * 60
+
 /**
  * Walk the chronological play history and group plays into
  * sessions of plays with no gap > 30 minutes. Returns a list of
  * session lists; each session is a list of mediaItemIds in
  * chronological order.
+ *
+ * B06: a single forward pass comparing each entry with the immediately
+ * preceding entry's timestamp. The previous implementation looked up
+ * `chronological.last { it.mediaItemId == lastInCurrent }` — the last
+ * occurrence of that track in the whole history, which for a repeated track
+ * lies in the future relative to the entry being placed (zero/negative gap,
+ * and O(n²)). `internal` so the unit tests in this module can pin the
+ * session contract directly.
  */
-private fun buildSessions(history: List<PlayHistoryEntity>): List<List<Long>> {
+internal fun buildSessions(history: List<PlayHistoryEntity>): List<List<Long>> {
     if (history.isEmpty()) return emptyList()
     val chronological = history.sortedBy { it.playedAtEpochSeconds }
     val sessions = mutableListOf<MutableList<Long>>()
-    val sessionGapMs = 30L * 60 * 1000
+    var previousTimestamp: Long? = null
     for (entry in chronological) {
-        val current = sessions.lastOrNull()
-        if (current == null) {
-            sessions += mutableListOf(entry.mediaItemId)
-            continue
-        }
-        val lastInCurrent = current.last()
-        val lastTs = chronological.last { it.mediaItemId == lastInCurrent }.playedAtEpochSeconds
-        if (entry.playedAtEpochSeconds - lastTs > sessionGapMs) {
+        val previous = previousTimestamp
+        if (previous == null || entry.playedAtEpochSeconds - previous > SESSION_GAP_SECONDS) {
             sessions += mutableListOf(entry.mediaItemId)
         } else {
-            current.add(entry.mediaItemId)
+            sessions.last().add(entry.mediaItemId)
         }
+        previousTimestamp = entry.playedAtEpochSeconds
     }
     return sessions
 }

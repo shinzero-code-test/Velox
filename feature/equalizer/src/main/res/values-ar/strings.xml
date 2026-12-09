@@ -17,4 +17,8 @@
 
     <string name="equalizer_bass_boost">تعزيز الجهير</string>
     <string name="equalizer_virtualizer">المؤثر المجسّم</string>
+
+    <string name="equalizer_band_description">نطاق %1$s، %2$d ديسيبل</string>
+    <string name="equalizer_band_increase">زيادة مستوى النطاق</string>
+    <string name="equalizer_band_decrease">خفض مستوى النطاق</string>
 </resources>

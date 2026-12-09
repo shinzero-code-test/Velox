@@ -48,10 +48,23 @@ class SilenceDetector @Inject constructor() {
         pcm: ByteArray,
         sampleRate: Int,
         trackDurationMs: Long,
-    ): List<IntroOutro> {
-        if (pcm.isEmpty() || sampleRate <= 0) return emptyList()
+    ): List<IntroOutro> = detect(mediaItemId, pcm.toShortLE(), sampleRate, trackDurationMs)
 
-        val samples = pcm.toShortLE()
+    /**
+     * ShortArray form of [detect]: same windows and thresholds, but the
+     * caller (the decoder pipeline) keeps its samples as shorts and avoids
+     * the `ShortArray` → `ByteArray` → `ShortArray` round trip. The
+     * ByteArray overload above delegates here so both paths share one
+     * implementation.
+     */
+    fun detect(
+        mediaItemId: Long,
+        samples: ShortArray,
+        sampleRate: Int,
+        trackDurationMs: Long,
+    ): List<IntroOutro> {
+        if (samples.isEmpty() || sampleRate <= 0) return emptyList()
+
         val windowSizeMs = 100
         val windowSizeSamples = (sampleRate * windowSizeMs / 1000).coerceAtLeast(1)
         val silenceDbThreshold = -50.0

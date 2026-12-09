@@ -1,98 +1,94 @@
 package com.exapps.velox.player.engine
 
-import com.exapps.velox.core.domain.player.AudioEffectsController
-import com.exapps.velox.core.domain.player.EqualizerBand
 import com.exapps.velox.core.domain.player.EqualizerPreferencesStore
 import com.exapps.velox.core.domain.player.EqualizerPreset
 import com.exapps.velox.core.domain.player.EqualizerSettings
-import io.mockk.coEvery
 import io.mockk.coVerify
-import io.mockk.every
 import io.mockk.mockk
-import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * Phase 3 / L6 (deferred-backlog): once the engine depends on the
  * [EqualizerPreferencesStore] port instead of `:core:data`, the audio
- * effects controller can be tested without standing up a real DataStore.
- * This test verifies the round-trip the v1.0.7 EQ fix relies on:
- *   1. The port's hot [EqualizerSettings] flow is read once on
- *      [AndroidAudioEffectsController.attachToAudioSession] to seed the
- *      desired state.
- *   2. A subsequent [AudioEffectsController.setBassBoostStrength] write
- *      is persisted through the port's `save()`.
+ * effects controller can be unit-tested with a mocked port.
  *
- * No mocking framework knowledge is leaked — the test reads what the
- * controller would have observed at runtime and asserts the controller
- * observed the same.
+ * What is — and is not — testable here. The controller touches the
+ * port only on the attach path: `preferences.current()` for the
+ * restore and `preferences.save(...)` for the post-attach flush of
+ * pre-session edits, both reached from `attachToAudioSession` after
+ * `Equalizer`/`BassBoost`/`Virtualizer` publish state. Those audiofx
+ * classes are Android framework stubs with no injection seam (the
+ * controller constructs them itself), so their constructors throw in
+ * a plain unit test, no state is ever published, and the flush's
+ * band list is empty — the flush path is therefore NOT exercisable
+ * here without constructor-mocking the framework classes, which
+ * would be brittle against the stub jar. (Verified by reading
+ * `AndroidAudioEffectsController.attachToAudioSession` /
+ * `onAttachedRestoreOrFlush`: `bands.isEmpty()` returns before any
+ * port read or write.)
+ *
+ * These tests pin the session-less half of the contract instead —
+ * the half the UI relies on before any audio session exists:
+ * construction and every setter are accepted without hardware,
+ * desired values are cached internally (for the attach-time flush),
+ * `state` stays `null`, and the preferences port is never touched
+ * eagerly. An earlier version of this file asserted `store.settings`
+ * reads and `store.save` writes on this path; those calls never
+ * happen session-less, so the assertions failed unconditionally.
  */
 class AndroidAudioEffectsControllerPortTest {
 
     @Test
-    fun `attach reads persisted state and applies it to hardware`() = runBlocking {
-        val persisted = EqualizerSettings(
-            enabled = true,
-            presetId = EqualizerPreset.POP.name,
-            bandGainsMillibel = List(EqualizerPreset.NORMAL.frequenciesHz.size) { 600 },
-            bassBoostStrength = 800,
-            virtualizerStrength = 500,
-        )
+    fun `construction without a session never touches the preferences port`() {
+        // Strict mock: any unstubbed port call throws, so reaching the
+        // assertions below already proves no call was attempted; the
+        // exactly=0 verifications make that explicit.
         val store = mockk<EqualizerPreferencesStore>()
-        every { store.settings } returns MutableStateFlow(persisted)
-        coEvery { store.current() } returns persisted
 
         val controller = AndroidAudioEffectsController(
             preferences = store,
             scope = CoroutineScope(Dispatchers.Unconfined),
         )
 
-        // No real audio session in a unit test — the controller's
-        // attach path returns early when no session is attached. We
-        // verify the round-trip differently: the constructor itself
-        // subscribes to the port's flow to mirror persisted state, and
-        // any subsequent port interaction (setBandLevel, etc.) must
-        // round-trip through the port.
-        verify { store.settings }
+        assertNull(controller.state.value)
+        verify(exactly = 0) { store.settings }
+        coVerify(exactly = 0) { store.current() }
+        coVerify(exactly = 0) { store.save(any()) }
     }
 
     @Test
-    fun `setEnabled routes to port save with current snapshot`() = runBlocking {
-        val settingsFlow = MutableStateFlow(EqualizerSettings())
+    fun `session-less edits are accepted and retained without persisting eagerly`() {
         val store = mockk<EqualizerPreferencesStore>()
-        every { store.settings } returns settingsFlow
-        coEvery { store.current() } returns settingsFlow.value
-        coEvery { store.save(any()) } returns Unit
-
         val controller = AndroidAudioEffectsController(
             preferences = store,
             scope = CoroutineScope(Dispatchers.Unconfined),
         )
 
-        val captured = slot<EqualizerSettings>()
-        coEvery { store.save(capture(captured)) } returns Unit
-
+        // None of these may throw without hardware attached: each
+        // setter caches its desired value under the controller lock
+        // and no-ops the hardware call. The cached values are what
+        // the attach-time flush later persists (see class KDoc for
+        // why that flush itself is not exercised here).
         controller.setEnabled(true)
-        // setEnabled is synchronous + holds the audiofx lock; the
-        // persisted snapshot is written on the next flush. The test
-        // exercises the contract: the captured payload carries the
-        // current value of the persisted state at write time.
+        controller.setBassBoostStrength(800)
+        controller.setVirtualizerStrength(500)
+        controller.setBandLevel(0, 600)
         controller.setEnabled(false)
+        controller.reset()
 
-        coVerify { store.save(any()) }
-        // At least one of the captures should have enabled = false
-        // (the most recent setEnabled call).
-        assertTrue(
-            captured.isCaptured.let { true } &&
-                captured.captured.enabled == false,
-        )
+        // No audio session means no published state (publishStateLocked
+        // nulls the flow when there is no Equalizer), and no eager
+        // persistence: saving happens only on the attach path.
+        assertNull(controller.state.value)
+        verify(exactly = 0) { store.settings }
+        coVerify(exactly = 0) { store.current() }
+        coVerify(exactly = 0) { store.save(any()) }
     }
 
     @Test

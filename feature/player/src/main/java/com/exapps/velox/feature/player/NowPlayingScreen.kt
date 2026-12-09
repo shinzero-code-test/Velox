@@ -111,6 +111,11 @@ fun NowPlayingScreen(
     val activeLyricIndex by viewModel.activeLyricIndex.collectAsStateWithLifecycle()
     var showLyrics by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf(false) }
+    // Capture the track being edited when the dialog opens: the player
+    // state keeps moving (auto-advance) while the dialog is up, so reading
+    // `state.currentItem` at save time could write to the wrong track —
+    // and force-unwrapping it there crashed when the queue emptied.
+    var editingItem by remember { mutableStateOf<com.exapps.velox.core.domain.model.MediaItem?>(null) }
     var showMarkersSheet by remember { mutableStateOf(false) }
     val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
     val chapters by viewModel.chapters.collectAsStateWithLifecycle()
@@ -362,7 +367,10 @@ fun NowPlayingScreen(
                         VeloxGlassIconButton(
                             icon = Icons.Filled.Edit,
                             contentDescription = stringResource(R.string.cd_edit_info),
-                            onClick = { showEditDialog = true },
+                            onClick = {
+                                editingItem = item
+                                showEditDialog = true
+                            },
                         )
                         VeloxGlassIconButton(
                             icon = if (state.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
@@ -391,17 +399,23 @@ fun NowPlayingScreen(
         }
     }
 
-    if (showEditDialog && state.currentItem != null) {
-        EditInfoDialog(
-            initialTitle = state.currentItem?.title.orEmpty(),
-            initialArtist = state.currentItem?.artistName.orEmpty(),
-            initialAlbum = state.currentItem?.albumTitle.orEmpty(),
-            onSave = { title, artist, album ->
-                viewModel.onSaveTrackMetadata(state.currentItem!!.id, title, artist, album)
-                showEditDialog = false
-            },
-            onDismiss = { showEditDialog = false },
-        )
+    if (showEditDialog) {
+        editingItem?.let { track ->
+            EditInfoDialog(
+                initialTitle = track.title,
+                initialArtist = track.artistName.orEmpty(),
+                initialAlbum = track.albumTitle.orEmpty(),
+                onSave = { title, artist, album ->
+                    viewModel.onSaveTrackMetadata(track.id, title, artist, album)
+                    showEditDialog = false
+                    editingItem = null
+                },
+                onDismiss = {
+                    showEditDialog = false
+                    editingItem = null
+                },
+            )
+        }
     }
 
     if (showQueueSheet) {
@@ -752,15 +766,23 @@ private fun LyricsPanel(
     }
 
     if (lyrics.syncedLines.isNotEmpty()) {
+        // The panel sits inside the screen's verticalScroll column, where
+        // height is unbounded: a LazyColumn there throws
+        // IllegalStateException ("measured with infinity max height").
+        // Cap it exactly like the plain-text branch below (240.dp) so its
+        // constraints are finite; auto-scroll inside the cap is unchanged.
         LazyColumn(
             state = listState,
-            modifier = modifier.fillMaxWidth().padding(vertical = VeloxSpacing.md),
+            modifier = modifier.fillMaxWidth().heightIn(max = 240.dp).padding(vertical = VeloxSpacing.md),
             contentPadding = PaddingValues(horizontal = VeloxSpacing.lg, vertical = VeloxSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(VeloxSpacing.xs),
         ) {
             // L5: key by timestamp, not by index, so reorders/replaces don't
-            // throw the list state.
-            itemsIndexed(lyrics.syncedLines, key = { _, line -> line.timeMs ?: line.text.hashCode().toLong() }) { index, line ->
+            // throw the list state. The index suffix keeps keys unique when
+            // an .lrc repeats a timestamp (blank "♪" lines, dual vocal
+            // lines) — duplicate keys crash LazyColumn outright. The list
+            // is static per track, so the suffix costs no reuse.
+            itemsIndexed(lyrics.syncedLines, key = { index, line -> "${line.timeMs ?: -1L}:$index" }) { index, line ->
                 val active = index == activeIndex
                 Text(
                     text = line.text.ifBlank { "♪" },

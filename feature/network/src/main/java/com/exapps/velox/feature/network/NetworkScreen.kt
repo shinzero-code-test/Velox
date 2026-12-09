@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,8 +78,13 @@ fun NetworkScreen(
     // participates in the standard Compose snapshot system.
     val isBrowsingState by viewModel.isBrowsing.collectAsStateWithLifecycle()
 
-    var showAddDialog by remember { mutableStateOf(false) }
-    var editTarget by remember { mutableStateOf<com.exapps.velox.core.network.model.NetworkServer?>(null) }
+    // M-2: the editor dialog and its target survive process death /
+    // language recreation. Only the target id is saveable (NetworkServer
+    // is not Bundle-saveable); the server itself is re-resolved from
+    // the list flow below, degrading to the add form if it was deleted.
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var editTargetId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val editTarget = editTargetId?.let { id -> servers.firstOrNull { it.id == id } }
 
     // M1 (features review): a snackbar surfaces the rejected-stream reason
     // without stealing focus from the URL field. The message is owned by
@@ -160,10 +166,10 @@ fun NetworkScreen(
                     recents = recents,
                     onPlayStream = viewModel::playStream,
                     onOpenServer = viewModel::openServer,
-                    onEdit = { editTarget = it; showAddDialog = true },
+                    onEdit = { editTargetId = it.id; showAddDialog = true },
                     onDelete = viewModel::deleteServer,
                     onTest = viewModel::testServer,
-                    onAdd = { editTarget = null; showAddDialog = true },
+                    onAdd = { editTargetId = null; showAddDialog = true },
                 )
             }
         } else {
@@ -177,10 +183,10 @@ fun NetworkScreen(
                     recents = recents,
                     onPlayStream = viewModel::playStream,
                     onOpenServer = viewModel::openServer,
-                    onEdit = { editTarget = it; showAddDialog = true },
+                    onEdit = { editTargetId = it.id; showAddDialog = true },
                     onDelete = viewModel::deleteServer,
                     onTest = viewModel::testServer,
-                    onAdd = { editTarget = null; showAddDialog = true },
+                    onAdd = { editTargetId = null; showAddDialog = true },
                     modifier = Modifier
                         .fillMaxHeight()
                         .weight(1f)
@@ -213,7 +219,7 @@ fun NetworkScreen(
         ServerEditorDialog(
             existing = editTarget,
             onSave = { name, protocol, host, port, user, pass, base, secure ->
-                viewModel.saveServer(name, protocol, host, port, user, pass, base, secure, editTarget?.id)
+                viewModel.saveServer(name, protocol, host, port, user, pass, base, secure, editTargetId)
                 showAddDialog = false
             },
             onDismiss = { showAddDialog = false },
@@ -367,6 +373,9 @@ private fun TestButton(server: com.exapps.velox.core.network.model.NetworkServer
 
 @Composable
 private fun StreamUrlField(onPlay: (String) -> Unit) {
+    // Deliberately NOT saveable: stream URLs can embed credentials
+    // (user:pass@, signed tokens), so the typed text must not enter
+    // saved-instance state (same rationale as the server password).
     var url by remember { mutableStateOf("") }
     OutlinedTextField(
         value = url,
@@ -510,14 +519,22 @@ private fun ServerEditorDialog(
     ) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var name by remember { mutableStateOf(existing?.name.orEmpty()) }
-    var protocol by remember { mutableStateOf(existing?.protocol ?: NetworkProtocol.SMB) }
-    var host by remember { mutableStateOf(existing?.host.orEmpty()) }
-    var port by remember { mutableStateOf(existing?.port?.toString() ?: "") }
-    var username by remember { mutableStateOf(existing?.username.orEmpty()) }
-    var password by remember { mutableStateOf(existing?.password.orEmpty()) }
-    var basePath by remember { mutableStateOf(existing?.basePath ?: "/") }
-    var secure by remember { mutableStateOf(existing?.secure ?: false) }
+    // M-2: every field except password is saveable, keyed by the
+    // edited server's id (null = add form), so a typed draft
+    // survives process death / language recreation while switching
+    // servers still re-seeds from that server's stored values.
+    // Password alone is excluded (credential, see below). On normal
+    // dismiss the dialog leaves composition and the saved entries
+    // are dropped.
+    var name by rememberSaveable(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
+    var protocol by rememberSaveable(existing?.id) { mutableStateOf(existing?.protocol ?: NetworkProtocol.SMB) }
+    var host by rememberSaveable(existing?.id) { mutableStateOf(existing?.host.orEmpty()) }
+    var port by rememberSaveable(existing?.id) { mutableStateOf(existing?.port?.toString() ?: "") }
+    var username by rememberSaveable(existing?.id) { mutableStateOf(existing?.username.orEmpty()) }
+    // Password deliberately excluded from saved state (credential): plain remember, keyed by server id only so switching servers still re-seeds it.
+    var password by remember(existing?.id) { mutableStateOf(existing?.password.orEmpty()) }
+    var basePath by rememberSaveable(existing?.id) { mutableStateOf(existing?.basePath ?: "/") }
+    var secure by rememberSaveable(existing?.id) { mutableStateOf(existing?.secure ?: false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

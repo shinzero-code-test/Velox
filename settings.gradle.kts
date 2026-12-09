@@ -40,7 +40,6 @@ include(":feature:player")
 include(":feature:playlists")
 include(":feature:settings")
 include(":feature:equalizer")
-include(":feature:subtitles")
 include(":feature:network")
 
 // :player:* — the playback engine itself, kept independent of any single feature

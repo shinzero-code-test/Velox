@@ -70,16 +70,36 @@ private class RoutingDataSource(
         // than crashing the loader thread.
         if (active != null) throw java.io.IOException("RoutingDataSource.open called twice")
         val scheme = dataSpec.uri.scheme?.lowercase()
+        // Resolve the provider ONCE into a local (audit B5/H5): the old
+        // code looked it up twice and force-unwrapped the second result,
+        // so disabling that plugin from Settings between the two calls
+        // (loader thread vs main thread) threw an NPE out of open()
+        // instead of a clean null/fallback.
+        val pluginProvider = scheme?.let { pluginRegistry.providerForScheme(it) }
+        val isLegacyNetworkScheme =
+            scheme == "smb" || scheme == "ftp" || scheme == "dav" || scheme == "davs"
         val dataSource: DataSource = when {
             // Phase 2 path: SMB/FTP/WebDAV through the existing
-            // credential-aware NetworkClient surface.
-            scheme == "smb" || scheme == "ftp" || scheme == "dav" || scheme == "davs" ->
+            // credential-aware NetworkClient surface — but ONLY when the
+            // corresponding built-in provider (velox-smb / velox-ftp /
+            // velox-webdav) is enabled. `providerForScheme` already
+            // filters disabled ids, so a disabled built-in yields null
+            // here (audit finding 1b / Principal B5: previously this
+            // branch ran BEFORE the registry was consulted, so the
+            // Settings → Plugins disable toggle was a no-op for playback).
+            isLegacyNetworkScheme && pluginProvider != null ->
                 NetworkStreamDataSource(networkRepository, clients)
+            // Disabled (or unregistered) built-in: NEVER fall back to
+            // the legacy client — disabling velox-smb must actually
+            // stop smb:// playback. Routing the scheme to the fallback
+            // surfaces a retryable error from the default chain.
+            isLegacyNetworkScheme -> fallback
             // Phase 3 / Milestone 4 path: any other scheme a plugin
-            // claims. The first-party HttpUrlProvider covers http/https
-            // (passthrough); future plugins will plug in here.
-            scheme != null && pluginRegistry.providerForScheme(scheme) != null ->
-                PluginStreamDataSource(pluginRegistry.providerForScheme(scheme)!!)
+            // claims, including APK-discovered providers (now merged
+            // into the registry's hot map). The first-party
+            // HttpUrlProvider covers http/https (passthrough).
+            pluginProvider != null ->
+                PluginStreamDataSource(pluginProvider)
             else -> fallback
         }
         listeners.forEach(dataSource::addTransferListener)
@@ -203,6 +223,7 @@ private class PluginStreamDataSource(
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     private var stream: InputStream? = null
+    private var mediaStream: MediaStream? = null
     private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
     private var openedUri: android.net.Uri? = null
 
@@ -212,15 +233,65 @@ private class PluginStreamDataSource(
         // Plugins are expected to handle byte offsets natively if
         // they support ranges (HTTP, WebDAV, FTP do). We pass the
         // position through so the provider can avoid a full fetch
-        // for seeks. The wrapping `InputStream` may still start
-        // from the beginning if the plugin ignores the offset
-        // (e.g. a future NFS plugin) — in that case the standard
-        // skip-loop below catches up.
-        val mediaStream: MediaStream = kotlinx.coroutines.runBlocking {
+        // for seeks. The returned stream may still start earlier
+        // than `dataSpec.position` if the plugin ignored the offset
+        // (its honest `MediaStream.offset` says where it really
+        // starts) — the skip-loop below catches up from there.
+        val opened: MediaStream = kotlinx.coroutines.runBlocking {
             provider.openStream(url, dataSpec.position.takeIf { it > 0 })
         }
-        stream = mediaStream.read()
-        bytesRemaining = mediaStream.totalSize ?: C.LENGTH_UNSET.toLong()
+        mediaStream = opened
+        val input = opened.read()
+        stream = input
+        try {
+            // Honour DataSpec.position from the stream's honest start:
+            // skip the gap between where the bytes actually begin
+            // (`MediaStream.offset`) and where Media3 asked us to start.
+            // Mirror the legacy loop above: throw loudly (after closing
+            // the stream) if the skip is stuck/short, so ExoPlayer
+            // surfaces a retryable error instead of decoding garbage
+            // from byte 0 at a mid-file position (audit B6).
+            if (opened.offset < dataSpec.position) {
+                var remainingToSkip = dataSpec.position - opened.offset
+                while (remainingToSkip > 0) {
+                    val skipped = input.skip(remainingToSkip)
+                    if (skipped <= 0) throw java.io.IOException(
+                        "Cannot honour DataSpec.position=${dataSpec.position} " +
+                            "(stream offset=${opened.offset}, stuck after " +
+                            "${dataSpec.position - remainingToSkip})"
+                    )
+                    remainingToSkip -= skipped
+                }
+            } else if (opened.offset > dataSpec.position) {
+                // Provider overshot the requested position: the stream
+                // cannot be rewound, so serving it would misalign the
+                // extractor. Fail loudly instead.
+                throw java.io.IOException(
+                    "Plugin stream starts at offset=${opened.offset}, past " +
+                        "DataSpec.position=${dataSpec.position}"
+                )
+            }
+        } catch (error: java.io.IOException) {
+            closeCurrentStream()
+            throw error
+        }
+        // Media3 `DataSource.open` contract (verified, audit finding 1c):
+        // the return value is the number of bytes readable from the
+        // OPENED source — i.e. remaining-from-position, capped by a
+        // bounded request length. `LENGTH_UNSET` (-1) means "unknown /
+        // unbounded" in both `DataSpec.length` and this return value.
+        val boundedLength = dataSpec.length
+            .takeIf { it != C.LENGTH_UNSET.toLong() }
+        val remainingFromTotal = opened.totalSize?.let { total ->
+            (total - dataSpec.position).coerceAtLeast(0L)
+        }
+        bytesRemaining = when {
+            remainingFromTotal != null && boundedLength != null ->
+                minOf(remainingFromTotal, boundedLength)
+            remainingFromTotal != null -> remainingFromTotal
+            boundedLength != null -> boundedLength
+            else -> C.LENGTH_UNSET.toLong()
+        }
         openedUri = dataSpec.uri
         transferStarted(dataSpec)
         return bytesRemaining
@@ -254,5 +325,11 @@ private class PluginStreamDataSource(
     private fun closeCurrentStream() {
         runCatching { stream?.close() }
         stream = null
+        // Also close the MediaStream itself (Principal M2): providers may
+        // hold resources beyond the raw InputStream (e.g. HTTP's
+        // StreamingMediaStream closes the OkHttp response). Idempotent —
+        // both are nulled here.
+        runCatching { mediaStream?.close() }
+        mediaStream = null
     }
 }

@@ -76,7 +76,14 @@ class EqualizerViewModel @Inject constructor(
     }
 
     private fun persist() {
-        val current = state.value ?: return
+        // Read the controller's own StateFlow, NOT this VM's derived
+        // `state` (stateIn + WhileSubscribed): persist() runs
+        // synchronously right after a setter, and the derived flow
+        // has not re-emitted yet, so reading it saved the PREVIOUS
+        // edit (stale-by-one). effects.state is updated synchronously
+        // by every setter (PLAYER lane), so it already reflects the
+        // edit that triggered this persist.
+        val current = effects.state.value ?: return
         viewModelScope.launch {
             preferences.save(
                 EqualizerSettings(

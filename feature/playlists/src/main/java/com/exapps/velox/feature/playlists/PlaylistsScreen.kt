@@ -38,7 +38,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.exapps.velox.core.common.util.ScreenState
+import com.exapps.velox.core.domain.model.MediaItem
 import com.exapps.velox.core.domain.model.Playlist
 import com.exapps.velox.core.domain.model.PlaylistType
 import com.exapps.velox.core.ui.components.ClickableGlassCard
@@ -63,9 +63,6 @@ import com.exapps.velox.core.ui.theme.VeloxTheme
 import com.exapps.velox.core.ui.theme.accentColor
 import com.exapps.velox.core.ui.theme.glassOutlineColor
 import com.exapps.velox.core.ui.theme.glassSurfaceColor
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 
 /** SCREEN_PLAYLISTS.md §2/§5 — system + user playlists, "+" to create, M3U import. */
 @Composable
@@ -74,6 +71,11 @@ fun PlaylistsScreen(
     modifier: Modifier = Modifier,
     windowSizeClass: WindowSizeClass = DefaultWindowSizeClass,
     viewModel: PlaylistsViewModel = hiltViewModel(),
+    // M-7: two-pane track taps (and Play All / Shuffle) navigate
+    // through this exactly like the single-pane detail route's
+    // onMediaItemClick does. Defaulted so preview/other call sites
+    // keep compiling; the NavHost passes its openMediaItem router.
+    onMediaItemClick: (MediaItem) -> Unit = {},
 ) {
     if (windowSizeClass.isCompact) {
         PlaylistsSinglePane(
@@ -83,7 +85,7 @@ fun PlaylistsScreen(
         )
     } else {
         PlaylistsTwoPane(
-            onMediaItemClick = onPlaylistClick, // the route's onPlaylistClick navigates
+            onMediaItemClick = onMediaItemClick,
             modifier = modifier,
             viewModel = viewModel,
         )
@@ -109,21 +111,25 @@ private fun PlaylistsSinglePane(
 
 @Composable
 private fun PlaylistsTwoPane(
-    onMediaItemClick: (Long) -> Unit,
+    onMediaItemClick: (MediaItem) -> Unit,
     modifier: Modifier,
     viewModel: PlaylistsViewModel,
 ) {
     var selectedPlaylistId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // H-2: the detail flow lives in the ViewModel keyed by this
+    // selection; syncing here keeps a single owner for the stream
+    // instead of rebuilding a stateIn per recomposition.
+    LaunchedEffect(selectedPlaylistId) {
+        viewModel.onPlaylistSelected(selectedPlaylistId)
+    }
     PlaylistsBase(
         onRowClick = { playlist -> selectedPlaylistId = playlist.id },
         showDetailPane = true,
         selectedPlaylistId = selectedPlaylistId,
         onClearSelection = { selectedPlaylistId = null },
-        // The pane's "tap to play" closes the visual gap: the route
-        // doesn't navigate to a player, so the in-place handler just
-        // delegates to the parent's route callback (which DOES
-        // navigate to Now Playing in the existing flow).
-        onMediaItemClick = { /* no-op; pane plays through VM */ },
+        // M-7: forward the real media-router callback so pane track
+        // taps navigate like the single-pane detail route does.
+        onMediaItemClick = onMediaItemClick,
         modifier = modifier,
         viewModel = viewModel,
     )
@@ -142,13 +148,16 @@ private fun PlaylistsBase(
     showDetailPane: Boolean,
     selectedPlaylistId: Long?,
     onClearSelection: () -> Unit,
-    onMediaItemClick: (Long) -> Unit,
+    onMediaItemClick: (MediaItem) -> Unit,
     modifier: Modifier,
     viewModel: PlaylistsViewModel,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val importMessage by viewModel.importMessage.collectAsStateWithLifecycle()
-    var showCreateDialog by remember { mutableStateOf(false) }
+    // M-2: saveable so the dialog (and the typed name below)
+    // survive process death / language recreation instead of
+    // silently vanishing mid-entry.
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
 
     val importSnackbar = remember { SnackbarHostState() }
     val importSuccess = stringResource(R.string.playlists_import_done)
@@ -165,11 +174,12 @@ private fun PlaylistsBase(
         }
     }
 
+    val importedFallbackName = stringResource(R.string.playlists_import_fallback)
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         uri?.let {
-            val name = it.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Imported"
+            val name = it.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: importedFallbackName
             viewModel.importM3u(it.toString(), name)
         }
     }
@@ -216,6 +226,7 @@ private fun PlaylistsBase(
                             selectedPlaylistId = selectedPlaylistId,
                             onRowClick = onRowClick,
                             onClearSelection = onClearSelection,
+                            onMediaItemClick = onMediaItemClick,
                             viewModel = viewModel,
                         )
                     } else {
@@ -252,7 +263,7 @@ private fun PlaylistsBase(
     }
 
     if (showCreateDialog) {
-        var name by remember { mutableStateOf("") }
+        var name by rememberSaveable { mutableStateOf("") }
         val isValid = name.trim().isNotEmpty()
         AlertDialog(
             onDismissRequest = { showCreateDialog = false },
@@ -295,27 +306,13 @@ private fun PlaylistsTwoPaneContent(
     selectedPlaylistId: Long?,
     onRowClick: (Playlist) -> Unit,
     onClearSelection: () -> Unit,
+    onMediaItemClick: (MediaItem) -> Unit,
     viewModel: PlaylistsViewModel,
 ) {
-    val libraryTracks by viewModel.playlistDetailFor(
-        // safe — the pane is only built when selectedPlaylistId != null,
-        // but we have to pass a Long to satisfy the type; we use 0L
-        // as a no-op sentinel and check first.
-        playlistId = selectedPlaylistId ?: 0L,
-    )
-        .map { detail ->
-            if (detail == null) {
-                com.exapps.velox.core.common.util.ScreenState.Loading
-            } else {
-                com.exapps.velox.core.common.util.ScreenState.Content(detail)
-            }
-        }
-        .stateIn(
-            scope = rememberCoroutineScope(),
-            started = SharingStarted.Eagerly,
-            initialValue = com.exapps.velox.core.common.util.ScreenState.Loading,
-        )
-        .collectAsStateWithLifecycle()
+    // H-2: hoisted to the ViewModel (stateIn(viewModelScope) keyed
+    // by the selected id via flatMapLatest). No per-recomposition
+    // stateIn / rememberCoroutineScope remains in composition.
+    val libraryTracks by viewModel.selectedPlaylistDetail.collectAsStateWithLifecycle()
 
     Row(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -353,9 +350,22 @@ private fun PlaylistsTwoPaneContent(
                     detail = detail,
                     isSystemPlaylist = viewModel.isSystemPlaylist(selectedPlaylistId),
                     onBack = null, // pane doesn't show a back button
-                    onPlayAll = { viewModel.onPlaylistPlayAll(selectedPlaylistId, shuffle = false) },
-                    onShuffle = { viewModel.onPlaylistPlayAll(selectedPlaylistId, shuffle = true) },
-                    onTrackClick = { track -> viewModel.onPlaylistTrackClick(selectedPlaylistId, track) },
+                    // M-7: play through the VM, then navigate via the
+                    // same media router the single-pane detail route
+                    // uses (PlaylistDetailScreen: VM play, then
+                    // onMediaItemClick). Play All / Shuffle report
+                    // the actual started item (post-shuffle) from
+                    // the VM, so video routing gets the right id.
+                    onPlayAll = {
+                        viewModel.onPlaylistPlayAll(selectedPlaylistId, shuffle = false, onMediaItemClick)
+                    },
+                    onShuffle = {
+                        viewModel.onPlaylistPlayAll(selectedPlaylistId, shuffle = true, onMediaItemClick)
+                    },
+                    onTrackClick = { track ->
+                        viewModel.onPlaylistTrackClick(selectedPlaylistId, track)
+                        onMediaItemClick(track)
+                    },
                     onRemoveTrack = { track -> viewModel.onPlaylistRemoveTrack(selectedPlaylistId, track.id) },
                     onAddTracksRequested = { /* pane has no add-tracks flow in v1.4.0; same as route flow but deferred */ },
                     onExportRequested = null, // export is a route-only flow for now

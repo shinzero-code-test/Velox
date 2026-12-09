@@ -2061,3 +2061,121 @@ existing collectors keep the current list until the next day's first
   continues to gate APK-form plugins.
 
 versionCode 28.
+
+---
+
+## v1.11.0 — six-lane audit remediation (Phase 3 hardening)
+
+A full-workspace audit (explore, principal review, backend, frontend, security,
+DevOps) followed by five fix lanes, a QA gate (initially BLOCK, two blockers
+fixed), and a security gate (CONDITIONAL-GO, conditions G-1..G-5 discharged).
+The v1.5.0-v1.10.0 waves had shipped with CI as the only compiler; this release
+fixes what that missed. Gates: `tmp/review/audit-v111-*.md`, synthesis in
+`tmp/review/audit-v111-synthesis.md`.
+
+### Plugin routing made true end-to-end
+- **APK-discovered providers now route.** `PluginRegistryAdapter` discovers once
+  (cached for process life, no per-`available()` PackageManager re-walk),
+  merges discovered providers into the hot scheme map first-party-wins.
+  Previously discovered plugins were listed in Settings but never routed.
+- **Per-plugin disable now works for SMB/FTP/WebDAV.** The routing gate checks
+  the registry before the legacy network branch; disabling `velox-smb` makes
+  `smb://` fail via the fallback instead of silently playing through legacy.
+  (Also: `ftps://` de-advertised — the FTP client is plaintext; it now errors
+  instead of silently downgrading.)
+- **`PluginStreamDataSource` honours the Media3 contract** (verified against
+  developer.android.com): `open()` returns remaining-from-position capped by
+  bounded length; honest-offset skip-loop throws `IOException` instead of
+  decoding garbage on seek. `HttpUrlProvider` reports offset 0 honestly on
+  200-to-range responses so the skip catches up.
+- Discovery instantiates via `Class.forName(name, false, loader)` with
+  assignability + public-no-arg-ctor pre-checks; duplicate-id squatters route
+  nothing (G-3c). R8 keeps added for `core.domain.plugin.**`.
+
+> **Security note (v1.11.0).** APK-form plugins signed with the same key as Velox (`SIGNATURE_MATCH` + the signature-level `PLUGIN_HOST` permission) are now loaded and routed by scheme, first-party providers winning on conflicts. Discovery loads each provider class without initialising it and instantiates only concrete `MediaSourceProvider` classes with a public no-arg constructor — but instantiation happens once, eagerly, when the playback graph is first built (in practice at app start), before the user opens Settings → Plugins and regardless of the per-plugin enable toggle. Disabling a plugin stops it being routed to and serving streams; it does not stop its code loading at process start. Plugin code runs in the Velox process by design (no sandbox): only install plugins you trust as much as Velox itself, and only on release-signed builds — never on debug-signed builds. Package-keyed consent-before-load is tracked follow-up work. Unchanged accepted risks: network credentials are stored in plaintext and exported in plaintext backups (use a low-privilege server account); FTP and non-secure WebDAV remain plaintext on the LAN.
+
+### Player correctness
+- **Sleep timer was dead** (OFF/END_OF_TRACK/END_OF_QUEUE early-returned;
+  OFF could not cancel; the watcher could never fire on natural auto-advance).
+  All three options now work; manual-skip/RepeatOne immunity preserved.
+- **Synced-lyrics crash fixed**: the lyrics `LazyColumn` inside the Now Playing
+  `verticalScroll` column is now height-bounded (deterministic crash on `.lrc`).
+- Controller commands serialised through one mutex (pause-during-play queues
+  in order); speed/track/subtitle commands await connect; reconnect retries
+  bounded + generation-guarded (docs-verified: no `release()` on disconnect).
+  Resume/intro-skip decided before `setMediaItems` (no post-start seek race).
+- **Subtitle auto-load implemented** (toggle was inert since Phase 1): local
+  items probe for sidecar `.srt/.vtt/.ttml/.ass/.ssa` on `Dispatchers.IO`,
+  start-item only; manual SAF picker unchanged.
+- EQ: strength setters/re-enable now apply correctly; VM persist reads the
+  synchronous controller state (was stale-by-one); slider readout % bug and
+  missing accessibility semantics fixed.
+
+### Audio analysis safety
+- Per-path dedup (chapter rows no longer block silence analysis), in-flight
+  tracking, synthetic network ids refused.
+- Decode capped at a documented 15-minute budget (~40 MB worst case, was
+  ~317 MB for a 2 h podcast -> OOM), cancellation-aware, extractor/codec
+  released on all paths. Stereo downmix implemented per verified MediaCodec
+  interleaved/native-order semantics.
+- **content:// URIs never analysed before** (`setDataSource(String)` is
+  file/http-only): decoder now uses the `Context`+`Uri` overload, so local
+  library tracks get analysis for the first time.
+- Startup DataStore primes are failure-isolated (corrupt DataStore no longer
+  crashes cold start).
+
+### Data correctness
+- **Rescan data-loss fixed**: a failed audio OR video cursor abort the whole
+  rescan before any deletion (previously one failed type wiped the other's
+  rows incl. favourites/tag edits). Stale-row deletion is now computed-set +
+  chunked deletes (<=900), replacing unbounded `NOT IN`.
+- Backup restore includes playlist-only tracks (playlists no longer restore
+  empty). Decoder preference reaches the engine (adapter cache now primed).
+- **Recommender time units fixed**: seconds/ms mixups in the 30-day cutoff,
+  TOD bucketing and session gap made personalisation uniform; `buildSessions`
+  rewritten (was using a future-occurrence lookup). Tests rebuilt + extended.
+- Room: `@Upsert` for `media_items` (web-verified: Room 2.8.4's default path
+  never enables `PRAGMA foreign_keys`, so CASCADE-wipe was latent; `@Upsert`
+  is correct under either regime). FK enablement deferred — see Deferred.
+- WebDAV: absolute-URL authority bug fixed (`dav://http:/...`); credential
+  host-pinning for browsing (foreign hrefs dropped; Basic auth gated by an
+  OkHttp-`HttpUrl`-parsed host check, differential-shape tests added).
+- Theme import: id regex + canonical containment (path traversal closed);
+  import now activates the imported theme and runs off-main.
+
+### UI / features
+- Library two-pane taps play the displayed queue (was empty); Playlists and
+  Library two-pane detail state hoisted to ViewModels (`flatMapLatest`).
+  Playlists pane taps navigate like single-pane.
+- "Permanently denied" permission state no longer shown before first request.
+- Server-editor drafts survive process death, except password and stream URL
+  which are deliberately never saved to instance state (credentials).
+
+### Build / CI honesty
+- New `ci.yml`: PR/push-to-main job runs `testDebugUnitTest`, `assembleDebug`,
+  `:core:data:assembleDebugAndroidTest` (compile-only; emulator execution is
+  follow-up) and uploads Room schemas + merged-manifest artifacts.
+- Release workflow now blocks on `apksigner verify` + badging-vs-tag version
+  check. Empty `:feature:subtitles` module deleted. QA gate initially BLOCKED
+  on two items (deterministically-red EQ port test; analysis dedup regression)
+  — both fixed before this release. String parity mechanically re-verified
+  clean in all modules by two independent lanes + orchestrator.
+
+### Deferred (tracked in tmp/review/deferred-backlog.md)
+FK-enablement decision (v5 migration; orphans currently possible but bounded);
+Room schemas 1-3 reconstruction from git history (`4.json` committed from CI;
+emulator `connectedAndroidTest` job); main branch protection; package-keyed
+plugin consent-before-load; in-process plugin refresh (restart required);
+`awaitController` poll replacement; negative-result analysis tombstone;
+sleep-timer hoist to domain `PlayerController`; END_OF_QUEUE under RepeatMode.ALL;
+recommender debounce snapshot redesign; SMB sibling of the WebDAV host check
+(unverified); Library single/two-pane dedupe.
+
+### Architecture corrections to earlier entries
+- `:player:engine` depends on `:core:domain`, `:core:common` AND
+  `:core:network` (the v1.10.0 "domain only" claim was wrong; the
+  `:core:data` decoupling from v1.1.0 does hold). Feature modules still import
+  `:core:data` concretes in places (equalizer/player/settings) — tracked.
+- `PROGRESS.md` v1.9.1's "`-Werror` is on" was wrong; no such setting exists.
+
+versionCode 29.

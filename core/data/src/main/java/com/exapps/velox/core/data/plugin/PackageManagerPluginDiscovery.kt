@@ -2,13 +2,15 @@ package com.exapps.velox.core.data.plugin
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.Build
 import com.exapps.velox.core.domain.plugin.MediaSourceProvider
 import com.exapps.velox.core.domain.plugin.PluginDiscovery
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dalvik.system.PathClassLoader
+import java.lang.reflect.Modifier
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Phase 3 / Wave 3 / Round 3.5e — APK-form plugin discovery.
@@ -45,12 +47,11 @@ class PackageManagerPluginDiscovery @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : PluginDiscovery {
 
-    override suspend fun discover(): List<MediaSourceProvider> {
+    override suspend fun discover(): List<MediaSourceProvider> = withContext(Dispatchers.IO) {
         val intent = android.content.Intent(ACTION_MEDIA_SOURCE_PROVIDER)
         // PackageManager.GET_META_DATA so the meta-data Bundle
         // for the service is available to loadClass.
-        val flags = PackageManager.GET_META_DATA or
-            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) PackageManager.GET_META_DATA else 0)
+        val flags = PackageManager.GET_META_DATA
 
         // queryIntentServices, not queryIntentActivities: the
         // plugin contract is a service with the
@@ -142,15 +143,26 @@ class PackageManagerPluginDiscovery @Inject constructor(
         // host, while the plugin's own classes resolve through
         // the APK's dex files.
         val classLoader = PathClassLoader(apkPath, context.classLoader)
-        val cls = Class.forName(className, true, classLoader)
-        // The plugin class must have a no-arg constructor and
-        // implement MediaSourceProvider. The reflective
-        // instantiation gives the plugin a chance to do its own
-        // initialisation in the constructor (matching the host's
-        // first-party Hilt-bound providers, which all do their
-        // work in the constructor).
-        val instance = cls.getDeclaredConstructor().newInstance()
-        instance as? MediaSourceProvider
+        // Security P-1 (v1.11.0): load WITHOUT initialising, then verify
+        // the class contract BEFORE anything runs. Previously
+        // `Class.forName(name, true, …)` executed static initialisers
+        // and `getDeclaredConstructor().newInstance()` ran the
+        // constructor before the `as?` cast decided whether the class
+        // was ever a MediaSourceProvider — so a same-signer APK could
+        // get arbitrary no-arg constructors (including host classes
+        // resolved through the parent loader) executed in-process.
+        // Now: only a concrete class assignable to MediaSourceProvider
+        // with a public no-arg constructor is ever instantiated, and
+        // instantiation happens exactly once (the registry caches the
+        // resulting instance for the life of the process).
+        val cls = Class.forName(className, false, classLoader)
+        if (cls.isInterface || Modifier.isAbstract(cls.modifiers)) return@runCatching null
+        if (!MediaSourceProvider::class.java.isAssignableFrom(cls)) return@runCatching null
+        // Public no-arg constructor only — `getConstructor()` throws
+        // NoSuchMethodException for private/package-private/absent ones.
+        val constructor = cls.getConstructor()
+        val instance = constructor.newInstance()
+        instance as MediaSourceProvider
     }.getOrNull()
 
     companion object {

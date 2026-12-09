@@ -44,6 +44,7 @@ fun PlaylistDetailScreen(
     val exportMessage by viewModel.exportMessage.collectAsStateWithLifecycle()
     var showAddTracksSheet by remember { mutableStateOf(false) }
 
+    val fallbackPlaylistName = stringResource(R.string.playlist_fallback_name)
     val exportSnackbar = remember { SnackbarHostState() }
     val exportSuccess = stringResource(R.string.playlists_export_done)
     val exportFailure = stringResource(R.string.playlists_export_failed)
@@ -79,7 +80,7 @@ fun PlaylistDetailScreen(
             onRemoveTrack = { track -> viewModel.onRemoveTrack(track.id) },
             onAddTracksRequested = { showAddTracksSheet = true },
             onExportRequested = {
-                val name = detail?.playlist?.name?.ifEmpty { "playlist" } ?: "playlist"
+                val name = detail?.playlist?.name?.ifEmpty { fallbackPlaylistName } ?: fallbackPlaylistName
                 exportLauncher.launch(name)
             },
         )
