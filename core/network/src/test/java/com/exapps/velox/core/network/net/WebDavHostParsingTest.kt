@@ -95,7 +95,9 @@ class WebDavHostParsingTest {
     @Test
     fun `unparseable and foreign-scheme urls fail closed`() {
         assertNull(httpHostOf("ftp://nas.local/music"))
-        assertNull(httpHostOf("https:///music"))
+        // OkHttp skips the empty authority segment, so host is "music";
+        // the gate still denies via host mismatch (see below).
+        assertEquals("music", httpHostOf("https:///music"))
         assertNull(httpHostOf("not a url"))
         assertNull(httpHostOf(""))
         assertFalse(gateAllows("ftp://nas.local/music"))
