@@ -34,7 +34,7 @@ class SilenceDetectorTest {
     fun `detect returns empty for all-loud PCM`() {
         // 60 seconds of 440 Hz sine wave at -10 dBFS amplitude.
         val pcm = synthesizeSine(
-            durationSeconds = 60,
+            durationSeconds = 60.0,
             frequencyHz = 440.0,
             amplitudeDb = -10.0,
             sampleRate = 44_100,

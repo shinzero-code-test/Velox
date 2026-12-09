@@ -1,5 +1,6 @@
 package com.exapps.velox.feature.library
 
+import androidx.compose.runtime.saveable.SaverScope
 import com.exapps.velox.core.domain.model.Album
 import com.exapps.velox.core.domain.model.Artist
 import com.exapps.velox.core.domain.model.Folder
@@ -8,6 +9,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+
+/**
+ * Minimal [SaverScope] for calling `Saver.save` from a plain unit
+ * test: `save` is a member extension with a `SaverScope` receiver,
+ * so it cannot be invoked bare. Everything is declared saveable;
+ * [CollectionKeySaver] only ever produces Strings.
+ */
+private object TestSaverScope : SaverScope {
+    override fun canBeSaved(value: Any): Boolean = true
+}
 
 /**
  * Phase 3 / Milestone 3 completion — Better tablet layouts. Pure
@@ -70,7 +81,7 @@ class CollectionKeyTest {
     @Test
     fun `Saver round-trips an AlbumKey`() {
         val key: CollectionKey = CollectionKey.AlbumKey(albumId = 99L, title = "Wish You Were Here")
-        val saved = CollectionKeySaver.save(key)
+        val saved = with(TestSaverScope) { CollectionKeySaver.save(key) }
         assertNotNull(saved)
         val restored = CollectionKeySaver.restore(saved!!)
         assertEquals(key, restored)
@@ -79,7 +90,7 @@ class CollectionKeyTest {
     @Test
     fun `Saver round-trips an ArtistKey`() {
         val key: CollectionKey = CollectionKey.ArtistKey(artistId = 12L, title = "Daft Punk")
-        val restored = CollectionKeySaver.restore(CollectionKeySaver.save(key)!!)
+        val restored = CollectionKeySaver.restore(with(TestSaverScope) { CollectionKeySaver.save(key) }!!)
         assertEquals(key, restored)
     }
 
@@ -89,20 +100,20 @@ class CollectionKeyTest {
             folderPath = "/storage/emulated/0/Music/Some/Deep/Path",
             title = "Deep",
         )
-        val restored = CollectionKeySaver.restore(CollectionKeySaver.save(key)!!)
+        val restored = CollectionKeySaver.restore(with(TestSaverScope) { CollectionKeySaver.save(key) }!!)
         assertEquals(key, restored)
     }
 
     @Test
     fun `Saver round-trips a GenreKey`() {
         val key: CollectionKey = CollectionKey.GenreKey(genre = "Hip-Hop", title = "Hip-Hop")
-        val restored = CollectionKeySaver.restore(CollectionKeySaver.save(key)!!)
+        val restored = CollectionKeySaver.restore(with(TestSaverScope) { CollectionKeySaver.save(key) }!!)
         assertEquals(key, restored)
     }
 
     @Test
     fun `Saver encodes null as empty string and restores to null`() {
-        assertEquals("", CollectionKeySaver.save(null))
+        assertEquals("", with(TestSaverScope) { CollectionKeySaver.save(null) })
         assertNull(CollectionKeySaver.restore(""))
     }
 }

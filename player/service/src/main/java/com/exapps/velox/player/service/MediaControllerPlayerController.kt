@@ -456,7 +456,7 @@ class MediaControllerPlayerController @Inject constructor(
                 ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
             else -> return null
         }
-        context.contentResolver.query(
+        return context.contentResolver.query(
             mediaUri,
             arrayOf(MediaStore.MediaColumns.DATA),
             null, null, null,
